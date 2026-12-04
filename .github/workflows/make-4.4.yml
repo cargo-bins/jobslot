@@ -1,5 +1,13 @@
 name: test make-4.4
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded PR runs; every push to main still runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
@@ -13,6 +21,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         rust: [stable, beta, nightly]
+        # macOS runners are scarce: only test stable there.
+        exclude:
+          - os: macos-latest
+            rust: beta
+          - os: macos-latest
+            rust: nightly
     defaults:
       run:
         shell: bash
