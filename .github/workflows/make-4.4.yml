@@ -19,13 +19,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15-intel]
         rust: [stable, beta, nightly]
-        # macOS runners are scarce: only test stable there.
+        # macOS runners are scarce: only test stable there. arm64 runners are
+        # often never acquired, so use the Intel pool.
         exclude:
-          - os: macos-latest
+          - os: macos-15-intel
             rust: beta
-          - os: macos-latest
+          - os: macos-15-intel
             rust: nightly
     defaults:
       run:
