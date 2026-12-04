@@ -1,5 +1,13 @@
 name: test make-4.4
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded PR runs; every push to main still runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
