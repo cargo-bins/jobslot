@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.25](https://github.com/cargo-bins/jobslot/compare/v0.2.24...v0.2.25) - 2026-12-04
+
+### Other
+
+- skip duplicate push runs and cancel superseded PR runs ([#103](https://github.com/cargo-bins/jobslot/pull/103))
+- Update windows-sys requirement from 0.61.0 to 0.101.0 ([#102](https://github.com/cargo-bins/jobslot/pull/102))
+- Bump actions/cache from 5 to 6 ([#101](https://github.com/cargo-bins/jobslot/pull/101))
+- Bump actions/checkout from 6 to 7 ([#99](https://github.com/cargo-bins/jobslot/pull/99))
+- Fix CHANGELOG.md format
+
 ## [0.2.24](https://github.com/cargo-bins/jobslot/compare/v0.2.23...v0.2.24) - 2026-02-02
 
 ### Other
