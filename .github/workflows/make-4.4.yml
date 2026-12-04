@@ -19,14 +19,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, macos-latest]
         rust: [stable, beta, nightly]
-        # macOS runners are scarce: only test stable there. arm64 runners are
-        # often never acquired, so use the Intel pool until they are reliable
-        # again (macos-15-intel is retired in fall 2027).
-        include:
-          - os: macos-15-intel
-            rust: stable
     defaults:
       run:
         shell: bash
