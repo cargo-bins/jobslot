@@ -36,8 +36,13 @@ impl ops::Deref for AsyncAcquireClient {
 impl AsyncAcquireClient {
     /// Create async acquire client
     pub fn new(try_acquire_client: TryAcquireClient) -> io::Result<Self> {
+        // SAFETY: the read fd is owned by the `Client` inside
+        // `try_acquire_client`, which `AsyncFd` keeps until it is dropped or
+        // `into_inner` is called, and `as_raw_fd` always returns that same fd.
         #[cfg(unix)]
-        return AsyncFd::with_interest(try_acquire_client, Interest::READABLE).map(Self);
+        return unsafe { AsyncFd::register_with_interest(try_acquire_client, Interest::READABLE) }
+            .map(Self)
+            .map_err(io::Error::from);
 
         #[cfg(not(unix))]
         return Ok(Self(try_acquire_client));
