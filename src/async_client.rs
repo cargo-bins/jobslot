@@ -17,7 +17,7 @@ type AsyncAcquireClientInner = AsyncFd<TryAcquireClient>;
 #[cfg(not(unix))]
 type AsyncAcquireClientInner = TryAcquireClient;
 
-/// Extension of [`Client`] that supports async acquire.
+/// Extension of [`TryAcquireClient`] that supports async acquire.
 #[derive(Debug)]
 pub struct AsyncAcquireClient(AsyncAcquireClientInner);
 

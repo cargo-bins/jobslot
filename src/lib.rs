@@ -115,9 +115,9 @@
 //! [docs]: http://make.mad-scientist.net/papers/jobserver-implementation/
 
 #![deny(missing_docs, missing_debug_implementations)]
-// only enables the nightly `doc_auto_cfg` feature when
+// only enables the nightly `doc_cfg` feature when
 // the `docsrs` configuration attribute is defined
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::{
     env,
@@ -534,8 +534,8 @@ impl Client {
     /// some programs, e.g. make < `4.4`.
     ///
     /// Using this method does provide better performance since it doesn't need
-    /// to call [`Command::pre_run`] to register a callback to run in the new
-    /// process and thus can use vfork + exec for better performance.
+    /// to register a `pre_exec` callback to run in the new process
+    /// and thus can use vfork + exec for better performance.
     pub fn configure_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
     where
         Cmd: Command,

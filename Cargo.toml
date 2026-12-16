@@ -7,7 +7,6 @@ authors = [
 ]
 license = "MIT/Apache-2.0"
 repository = "https://github.com/cargo-bins/jobslot"
-homepage = "https://github.com/cargo-bins/jobslot"
 documentation = "https://docs.rs/jobslot"
 description = """
 An implementation of the GNU make jobserver for Rust
@@ -18,7 +17,8 @@ rust-version = "1.85.0"
 # docs.rs-specific configuration, shamelessly copied from
 # https://stackoverflow.com/a/61417700/8375400.
 #
-# To test locally, use ` ./build_doc.sh`
+# To test locally, use
+# `RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features --no-deps`
 [package.metadata.docs.rs]
 # document all features
 all-features = true
