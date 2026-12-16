@@ -297,21 +297,35 @@ impl Client {
     where
         Cmd: Command,
     {
-        if !self.owns || self.get_fifo().is_some() {
+        // The child gets the fds named in `string_arg`. For an inherited
+        // client they are the ones our parent passed, not `self.read` and
+        // `self.write` (which may be copies), and they may have been marked
+        // close-on-exec since, e.g. by a program that keeps fds it inherited
+        // from leaking into its own children.
+        let ClientCreationArg::Fds { read, write } = self.creation_arg else {
             return;
-        }
+        };
+        let owns = self.owns;
+        // The program may have closed an inherited fd since and opened
+        // something else under its number, which must not leak into the
+        // child: only an fd still on our pipe is passed on.
+        let ids = [
+            file_id(self.read.as_raw_fd()),
+            file_id(self.write.as_raw_fd()),
+        ];
 
-        let read = self.read.as_raw_fd();
-        let write = self.write.as_raw_fd();
-
-        let mut fds = Some([read, write]);
+        let mut fds = Some([(read, ids[0]), (write, ids[1])]);
 
         let f = move || {
             // Make sure this function is executed only once,
             // so that the command may be reused with another
             // Client.
-            for fd in fds.take().iter().flatten() {
-                set_cloexec(*fd, false)?;
+            for &(fd, id) in fds.take().iter().flatten() {
+                if owns {
+                    set_cloexec(fd, false)?;
+                } else if id.is_some() && file_id(fd) == id {
+                    let _ = set_cloexec(fd, false);
+                }
             }
 
             Ok(())
@@ -382,6 +396,22 @@ fn create_pipe() -> io::Result<[RawFd; 2]> {
     set_cloexec(pipes[1], true)?;
 
     Ok(pipes)
+}
+
+/// The device and inode of the file `fd` refers to, or `None` if it isn't
+/// open. Async-signal-safe.
+// `as u64`: bionic's 32-bit `stat` has 64-bit fields, unlike its `dev_t`
+// and `ino_t`.
+#[allow(clippy::unnecessary_cast)]
+fn file_id(fd: c_int) -> Option<(u64, u64)> {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat only writes to `stat`, which is large enough.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: fstat succeeded, so it initialised `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Some((stat.st_dev as u64, stat.st_ino as u64))
 }
 
 fn set_cloexec(fd: c_int, set: bool) -> io::Result<()> {
