@@ -119,12 +119,9 @@
 // the `docsrs` configuration attribute is defined
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{
-    env,
-    error::Error as StdError,
-    ffi, fmt, io, ops, process,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
 
 use cfg_if::cfg_if;
 use scopeguard::{guard, ScopeGuard};
@@ -409,14 +406,14 @@ impl Client {
         if let Some(flag) = makeflags
             .clone()
             .filter_map(|s| s.strip_prefix(b"--jobserver-auth="))
-            .last()
+            .next_back()
         {
             imp::Client::open(flag)
         } else {
             imp::Client::open(
                 makeflags
                     .filter_map(|s| s.strip_prefix(b"--jobserver-fds="))
-                    .last()?,
+                    .next_back()?,
             )
         }
         .map(Self::new_inner)
@@ -499,13 +496,17 @@ impl Client {
         self.configure_and_run_inner(cmd, f, &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"])
     }
 
-    fn configure_and_run_inner<Cmd, F, R>(&self, mut cmd: Cmd, f: F, envs: &[&str]) -> io::Result<R>
+    fn configure_and_run_inner<Cmd, F, R>(&self, cmd: Cmd, f: F, envs: &[&str]) -> io::Result<R>
     where
         Cmd: Command,
         F: FnOnce(&mut Cmd) -> io::Result<R>,
     {
         #[cfg(unix)]
-        self.0.inner.pre_run(&mut cmd);
+        let cmd = {
+            let mut cmd = cmd;
+            self.0.inner.pre_run(&mut cmd);
+            cmd
+        };
 
         let arg = self.0.inner.string_arg();
         // Older implementations of make use `--jobserver-fds` and newer
@@ -698,6 +699,7 @@ pub enum IntoTryAcquireClientError {
 }
 
 impl fmt::Display for IntoTryAcquireClientError {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(unix)]

@@ -42,6 +42,7 @@ fn server() {
     assert_eq!(rx.recv().unwrap(), "hello!");
     t.join().unwrap();
     assert!(rx.recv().is_err());
+    assert!(child.wait().unwrap().success());
     client.acquire().unwrap();
 }
 

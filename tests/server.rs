@@ -9,13 +9,13 @@ use std::thread;
 
 #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, IntoTryAcquireClientError, TryAcquireClient};
+use jobslot::{Client, TryAcquireClient};
 
 fn get_try_acquire_client(client: Client) -> TryAcquireClient {
     match client.into_try_acquire_client() {
         Ok(client) => client,
         #[cfg(unix)]
-        Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
+        Err(jobslot::IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
         res => res.unwrap(),
     }
 }

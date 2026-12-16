@@ -99,8 +99,7 @@ impl Client {
             }
         }
 
-        Err(io::Error::new(
-            io::ErrorKind::Other,
+        Err(io::Error::other(
             "failed to find a unique name for a semaphore",
         ))
     }

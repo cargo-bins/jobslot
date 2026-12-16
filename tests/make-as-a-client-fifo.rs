@@ -12,7 +12,7 @@ fn main() {
             Command::new(env::var_os("MAKE").unwrap())
                 .env("MAKEFLAGS", env::var_os("CARGO_MAKEFLAGS").unwrap())
                 .env_remove("_DO_THE_TEST")
-                .args(&env::args_os().skip(1).collect::<Vec<_>>())
+                .args(env::args_os().skip(1))
                 .status()
                 .unwrap()
                 .code()
