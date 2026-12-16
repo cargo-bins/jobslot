@@ -5,15 +5,13 @@ use std::{
     fmt::Write,
     io,
     mem::MaybeUninit,
-    num::NonZeroIsize,
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
     ptr,
 };
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, FALSE, HANDLE as RawHandle, WAIT_ABANDONED, WAIT_FAILED,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        ERROR_ALREADY_EXISTS, FALSE, WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     System::{
         Threading::{
@@ -24,9 +22,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{Command, GenRandom};
-
-type LONG = i32;
+use crate::GenRandom;
 
 #[derive(Debug)]
 pub struct Client {
@@ -39,16 +35,14 @@ pub struct Acquired;
 
 impl Client {
     pub fn new(limit: usize) -> io::Result<Client> {
-        let limit: LONG = limit
-            .try_into()
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+        let limit: i32 = limit.try_into().map_err(io::Error::other)?;
 
         // Note that `limit == 0` is a valid argument above but Windows
         // won't let us create a semaphore with 0 slots available to it. Get
         // `limit == 0` working by creating a semaphore instead with one
         // slot and then immediately acquire it (without ever releaseing it
         // back).
-        let create_limit: LONG = if limit == 0 { 1 } else { limit };
+        let create_limit: i32 = if limit == 0 { 1 } else { limit };
 
         // Try a bunch of random semaphore names until we get a unique one,
         // but don't try for too long.
@@ -100,8 +94,7 @@ impl Client {
             }
         }
 
-        Err(io::Error::new(
-            io::ErrorKind::Other,
+        Err(io::Error::other(
             "failed to find a unique name for a semaphore",
         ))
     }
@@ -136,17 +129,13 @@ impl Client {
             WAIT_FAILED => Err(io::Error::last_os_error()),
             // We believe this should be impossible for a semaphore, but still
             // check the error code just in case it happens.
-            WAIT_ABANDONED => Err(io::Error::new(
-                io::ErrorKind::Other,
+            WAIT_ABANDONED => Err(io::Error::other(
                 "Wait on jobserver semaphore returned WAIT_ABANDONED",
             )),
-            ret => Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "Unexpected return value `{:#01x}` from WaitForSingleObject",
-                    ret
-                ),
-            )),
+            ret => Err(io::Error::other(format!(
+                "Unexpected return value `{:#x}` from WaitForSingleObject",
+                ret
+            ))),
         }
     }
 
@@ -158,7 +147,7 @@ impl Client {
         self.release_inner(None)
     }
 
-    fn release_inner(&self, prev_count: Option<&mut MaybeUninit<LONG>>) -> io::Result<()> {
+    fn release_inner(&self, prev_count: Option<&mut MaybeUninit<i32>>) -> io::Result<()> {
         // SAFETY: ReleaseSemaphore will write to prev_count is it is Some
         // and release semaphore self.sem by 1.
         let r = unsafe {

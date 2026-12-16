@@ -115,16 +115,13 @@
 //! [docs]: http://make.mad-scientist.net/papers/jobserver-implementation/
 
 #![deny(missing_docs, missing_debug_implementations)]
-// only enables the nightly `doc_auto_cfg` feature when
+// only enables the nightly `doc_cfg` feature when
 // the `docsrs` configuration attribute is defined
-#![cfg_attr(docsrs, feature(doc_auto_cfg))]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{
-    env,
-    error::Error as StdError,
-    ffi, fmt, io, ops, process,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+#[cfg(unix)]
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
 
 use cfg_if::cfg_if;
 use scopeguard::{guard, ScopeGuard};
@@ -409,14 +406,14 @@ impl Client {
         if let Some(flag) = makeflags
             .clone()
             .filter_map(|s| s.strip_prefix(b"--jobserver-auth="))
-            .last()
+            .next_back()
         {
             imp::Client::open(flag)
         } else {
             imp::Client::open(
                 makeflags
                     .filter_map(|s| s.strip_prefix(b"--jobserver-fds="))
-                    .last()?,
+                    .next_back()?,
             )
         }
         .map(Self::new_inner)
@@ -499,13 +496,17 @@ impl Client {
         self.configure_and_run_inner(cmd, f, &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"])
     }
 
-    fn configure_and_run_inner<Cmd, F, R>(&self, mut cmd: Cmd, f: F, envs: &[&str]) -> io::Result<R>
+    fn configure_and_run_inner<Cmd, F, R>(&self, cmd: Cmd, f: F, envs: &[&str]) -> io::Result<R>
     where
         Cmd: Command,
         F: FnOnce(&mut Cmd) -> io::Result<R>,
     {
         #[cfg(unix)]
-        self.0.inner.pre_run(&mut cmd);
+        let cmd = {
+            let mut cmd = cmd;
+            self.0.inner.pre_run(&mut cmd);
+            cmd
+        };
 
         let arg = self.0.inner.string_arg();
         // Older implementations of make use `--jobserver-fds` and newer
@@ -534,8 +535,8 @@ impl Client {
     /// some programs, e.g. make < `4.4`.
     ///
     /// Using this method does provide better performance since it doesn't need
-    /// to call [`Command::pre_run`] to register a callback to run in the new
-    /// process and thus can use vfork + exec for better performance.
+    /// to register a `pre_exec` callback to run in the new process
+    /// and thus can use vfork + exec for better performance.
     pub fn configure_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
     where
         Cmd: Command,
@@ -698,6 +699,7 @@ pub enum IntoTryAcquireClientError {
 }
 
 impl fmt::Display for IntoTryAcquireClientError {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(unix)]
