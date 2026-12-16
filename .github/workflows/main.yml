@@ -33,6 +33,12 @@ jobs:
         run: cargo update
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
+      # Same build as docs.rs, so removed nightly rustdoc features are caught
+      - name: Build docs like docs.rs
+        if: matrix.rust == 'nightly'
+        run: cargo doc --lib --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
 
   clippy:
     defaults:
