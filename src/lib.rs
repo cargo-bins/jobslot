@@ -122,7 +122,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
 
 use cfg_if::cfg_if;
-use scopeguard::guard;
 
 cfg_if! {
     if #[cfg(unix)] {
@@ -559,85 +558,6 @@ impl Client {
         }
 
         self.configure_inner(cmd, envs)
-    }
-
-    /// Configures `cmd` like [`Client::configure`], runs `f`, which should
-    /// spawn the process, then removes the environment variables again.
-    #[deprecated(
-        since = "0.2.27",
-        note = "use `Client::configure` or `CommandExt::jobserver` and spawn the command"
-    )]
-    pub fn configure_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, CARGO_ENVS, Self::configure_inner)
-    }
-
-    /// Same as [`Client::configure_and_run`] but configures like
-    /// [`Client::configure_make`].
-    #[deprecated(
-        since = "0.2.27",
-        note = "use `Client::configure_make` or `CommandExt::make_jobserver` and spawn the command"
-    )]
-    pub fn configure_make_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, MAKE_ENVS, Self::configure_inner)
-    }
-
-    /// Same as [`Client::configure_and_run`] but configures like
-    /// [`Client::configure_with_fifo`].
-    #[deprecated(
-        since = "0.2.27",
-        note = "use `Client::configure_with_fifo` and spawn the command"
-    )]
-    pub fn configure_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, CARGO_ENVS, Self::configure_with_fifo_inner)
-    }
-
-    /// Same as [`Client::configure_and_run`] but configures like
-    /// [`Client::configure_make_with_fifo`].
-    #[deprecated(
-        since = "0.2.27",
-        note = "use `Client::configure_make_with_fifo` and spawn the command"
-    )]
-    pub fn configure_make_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, MAKE_ENVS, Self::configure_with_fifo_inner)
-    }
-
-    fn configure_and_run_inner<Cmd, F, R>(
-        &self,
-        mut cmd: Cmd,
-        f: F,
-        envs: &[&str],
-        configure: fn(&Self, &mut Cmd, &[&str]),
-    ) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        configure(self, &mut cmd, envs);
-
-        // Use RAII to ensure env_remove is called on unwinding
-        let mut cmd = guard(cmd, move |mut cmd| {
-            for env in envs {
-                cmd.env_remove(env);
-            }
-        });
-
-        f(&mut cmd)
     }
 
     /// Blocks the current thread until a token is acquired.
