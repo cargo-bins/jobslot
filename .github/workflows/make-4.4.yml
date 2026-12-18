@@ -13,40 +13,33 @@ permissions: {}
 
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-  MAKE_VERSION: "4.4.1"
 
 jobs:
   test:
-    name: Test using make 4.4.1
+    name: Test using make 4.4 or later
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Ubuntu 26.04 and Homebrew ship GNU make 4.4.1, unlike the runners'
+        # default make (4.3 on ubuntu-latest, 3.81 on macOS). Homebrew's is
+        # `gmake`.
+        os: [ubuntu-26.04, macos-latest]
         rust: [stable, beta, nightly]
     defaults:
       run:
         shell: bash
+    env:
+      MAKE: ${{ startsWith(matrix.os, 'macos') && 'gmake' || 'make' }}
     steps:
-      - name: Cache make compiled
-        id: cache-make
-        uses: actions/cache@v6
-        with:
-          path: /usr/local/bin/make
-          key: ${{ matrix.os }}-make-${{ env.MAKE_VERSION }}
+      - name: Install GNU make (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: brew install make
 
-      # Compile it from source (temporarily)
-      - name: Make GNU Make from source
-        if: steps.cache-make.outputs.cache-hit != 'true'
+      - name: Verify that we are using make 4.4 or later
         run: |
-          curl "https://ftp.gnu.org/gnu/make/make-${MAKE_VERSION}.tar.gz" | tar xz
-          pushd "make-${MAKE_VERSION}"
-          ./configure
-          make -j 4
-          popd
-          cp -rp "make-${MAKE_VERSION}/make" /usr/local/bin
-
-      - name: Verify that we are using make 4.4.1
-        run: make -v | grep "GNU Make ${MAKE_VERSION}"
+          version=$("$MAKE" --version | sed -n '1s/^GNU Make //p')
+          echo "GNU make $version"
+          awk -F. '{ exit !($1 > 4 || ($1 == 4 && $2 >= 4)) }' <<< "$version"
 
       - uses: actions/checkout@v7
         with:
