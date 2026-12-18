@@ -317,15 +317,22 @@ impl Client {
             return None;
         };
         let owns = self.owns;
-        // The program may have closed an inherited fd since and opened
-        // something else under its number, which must not leak into the
-        // child: only an fd still on our pipe is passed on.
-        let ids = [
-            file_id(self.read.as_raw_fd()),
-            file_id(self.write.as_raw_fd()),
-        ];
-
-        let fds = [(read, ids[0]), (write, ids[1])];
+        let fds = [(read, &self.read), (write, &self.write)].map(|(fd, copy)| {
+            if owns {
+                // We made it close-on-exec.
+                return Some((fd, None));
+            }
+            // The program may have closed an inherited fd since and opened
+            // something else under its number, which must not leak into the
+            // child: only an fd still on our pipe is passed on.
+            let id = file_id(copy.as_raw_fd())?;
+            // One that isn't close-on-exec reaches the child without a hook.
+            (file_id(fd) == Some(id) && is_cloexec(fd)).then_some((fd, Some(id)))
+        });
+        if fds == [None, None] {
+            // Without a `pre_exec` hook, std can spawn with `posix_spawn`.
+            return None;
+        }
 
         let active = Arc::new(AtomicBool::new(true));
         let guard = PreRunGuard(active.clone());
@@ -337,10 +344,10 @@ impl Client {
                 return Ok(());
             }
 
-            for &(fd, id) in &fds {
+            for &(fd, id) in fds.iter().flatten() {
                 if owns {
                     set_cloexec(fd, false)?;
-                } else if id.is_some() && file_id(fd) == id {
+                } else if file_id(fd) == id {
                     let _ = set_cloexec(fd, false);
                 }
             }
@@ -441,6 +448,12 @@ fn file_id(fd: c_int) -> Option<(u64, u64)> {
     // SAFETY: fstat succeeded, so it initialised `stat`.
     let stat = unsafe { stat.assume_init() };
     Some((stat.st_dev as u64, stat.st_ino as u64))
+}
+
+/// Whether `fd` is open and close-on-exec.
+fn is_cloexec(fd: c_int) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    flags != -1 && flags & libc::FD_CLOEXEC != 0
 }
 
 fn set_cloexec(fd: c_int, set: bool) -> io::Result<()> {

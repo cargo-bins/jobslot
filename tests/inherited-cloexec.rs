@@ -31,6 +31,27 @@ fn main() {
         [read.parse().unwrap(), write.parse().unwrap()]
     }
 
+    /// Whether configuring a command for `client` adds a `pre_exec` hook,
+    /// which keeps std from spawning it with `posix_spawn`.
+    fn adds_hook(client: &Client) -> bool {
+        struct Recorder(bool);
+        impl jobslot::Command for Recorder {
+            fn env<K, V>(&mut self, _: K, _: V) -> &mut Self {
+                self
+            }
+            fn env_remove<K>(&mut self, _: K) -> &mut Self {
+                self
+            }
+            unsafe fn pre_exec<F>(&mut self, _: F) -> &mut Self {
+                self.0 = true;
+                self
+            }
+        }
+        let mut cmd = Recorder(false);
+        client.configure_and_run(&mut cmd, |_| Ok(())).unwrap();
+        cmd.0
+    }
+
     fn is_open(fd: libc::c_int) -> bool {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         flags != -1
@@ -47,9 +68,14 @@ fn main() {
         // into its children, like cargo-binstall does.
         Ok("middle") => {
             let client = unsafe { Client::from_env() }.expect("no jobserver from the server");
+            assert!(
+                !adds_hook(&client),
+                "hook for fds that stay open across exec"
+            );
             for fd in 3..1024 {
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
             }
+            assert!(adds_hook(&client), "no hook for close-on-exec fds");
             run(&client, "leaf");
         }
         Ok("leaf") => {
@@ -74,6 +100,7 @@ fn main() {
             for fd in opened {
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
             }
+            assert!(!adds_hook(&client), "hook for unrelated files");
             run(&client, "leaf-reused");
             mem::drop(client);
         }
