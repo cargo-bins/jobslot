@@ -246,6 +246,9 @@ fn set_envs<Cmd: Command>(cmd: &mut Cmd, envs: &[&str], value: &ffi::OsStr) {
 
 /// Configures a [`Command`] to give the processes it spawns access to a
 /// jobserver, like [`Client::configure`] and [`Client::configure_make`].
+///
+/// To use it next to `std::os::unix::process::CommandExt`, import it
+/// as `use jobslot::CommandExt as _;`.
 pub trait CommandExt: Command + Sized {
     /// Same as [`Client::configure`].
     fn jobserver(&mut self, client: &Client) -> &mut Self {
@@ -464,8 +467,8 @@ impl Client {
     /// the child process (or the equivalent of `Child::from_env` that `make`
     /// uses).
     ///
-    /// The configuration stays on `cmd`, so every process it spawns gets the
-    /// jobserver, however often and however late it is spawned.
+    /// The configuration stays on `cmd`, so every process it spawns is told
+    /// about the jobserver, however often it is spawned.
     ///
     /// ## Environment variables
     ///
@@ -478,9 +481,12 @@ impl Client {
     /// variable for the child process. On Unix, for a jobserver created by
     /// [`Client::new`], this also lets the two file descriptors of this
     /// client be inherited by the child, and `cmd` keeps them open for as long
-    /// as it lives, even after every `Client` is dropped. On Windows, `cmd`
-    /// does not keep the semaphore alive: keep a `Client` until the children
-    /// are spawned.
+    /// as it lives, even after every `Client` is dropped.
+    ///
+    /// `cmd` does not keep a fifo created by [`Client::new_with_fifo`] (which
+    /// is removed when the last `Client` is dropped) or a Windows semaphore
+    /// alive: keep a `Client` until the children no longer need the
+    /// jobserver.
     ///
     /// On platforms other than Unix and Windows this panics.
     pub fn configure<Cmd: Command>(&self, cmd: &mut Cmd) {
