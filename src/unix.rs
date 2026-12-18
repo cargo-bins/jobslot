@@ -400,29 +400,18 @@ impl Drop for Client {
 fn create_pipe() -> io::Result<[RawFd; 2]> {
     let mut pipes = [0; 2];
 
-    // Attempt atomically-create-with-cloexec if we can on Linux,
-    // detected by using the `syscall` function in `libc` to try to work
-    // with as many kernels/glibc implementations as possible.
+    // Atomically-create-with-cloexec on Linux, which has had pipe2 since
+    // 2.6.27, older than any kernel Rust supports.
     #[cfg(target_os = "linux")]
+    cvt(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) })?;
+
+    #[cfg(not(target_os = "linux"))]
     {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        cvt(unsafe { libc::pipe(pipes.as_mut_ptr()) })?;
 
-        static PIPE2_AVAILABLE: AtomicBool = AtomicBool::new(true);
-        if PIPE2_AVAILABLE.load(Relaxed) {
-            match cvt(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) }) {
-                Ok(_) => return Ok(pipes),
-                Err(err) if err.raw_os_error() != Some(libc::ENOSYS) => return Err(err),
-
-                // err.raw_os_error() == Some(libc::ENOSYS)
-                _ => PIPE2_AVAILABLE.store(false, Relaxed),
-            }
-        }
+        set_cloexec(pipes[0], true)?;
+        set_cloexec(pipes[1], true)?;
     }
-
-    cvt(unsafe { libc::pipe(pipes.as_mut_ptr()) })?;
-
-    set_cloexec(pipes[0], true)?;
-    set_cloexec(pipes[1], true)?;
 
     Ok(pipes)
 }
