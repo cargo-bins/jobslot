@@ -9,6 +9,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
+permissions: {}
+
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
   MAKE_VERSION: "4.4.1"
@@ -47,10 +49,14 @@ jobs:
         run: make -v | grep "GNU Make ${MAKE_VERSION}"
 
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
-          rustup toolchain add ${{ matrix.rust }} --no-self-update
-          rustup default ${{ matrix.rust }}
+          rustup toolchain add "$RUST" --no-self-update
+          rustup default "$RUST"
+        env:
+          RUST: ${{ matrix.rust }}
       - name: Create Cargo.lock
         run: cargo update
       - uses: Swatinem/rust-cache@v2
