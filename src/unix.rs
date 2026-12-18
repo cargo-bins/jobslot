@@ -8,6 +8,10 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit},
     os::unix::{ffi::OsStrExt, prelude::*},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 use libc::c_int;
@@ -293,7 +297,14 @@ impl Client {
         }
     }
 
-    pub fn pre_run<Cmd>(&self, cmd: &mut Cmd)
+    /// Makes the child that `cmd` spawns while the returned guard lives
+    /// inherit the jobserver fds named in `string_arg`.
+    ///
+    /// The `pre_exec` hook stays on `cmd`, which may be spawned again after
+    /// the guard (and even this client) is gone. Those children don't get the
+    /// jobserver in their environment, so the hook then does nothing: by
+    /// then the fd numbers may name unrelated files, or nothing at all.
+    pub fn pre_run<Cmd>(&self, cmd: &mut Cmd) -> Option<PreRunGuard>
     where
         Cmd: Command,
     {
@@ -303,7 +314,7 @@ impl Client {
         // close-on-exec since, e.g. by a program that keeps fds it inherited
         // from leaking into its own children.
         let ClientCreationArg::Fds { read, write } = self.creation_arg else {
-            return;
+            return None;
         };
         let owns = self.owns;
         // The program may have closed an inherited fd since and opened
@@ -314,13 +325,19 @@ impl Client {
             file_id(self.write.as_raw_fd()),
         ];
 
-        let mut fds = Some([(read, ids[0]), (write, ids[1])]);
+        let fds = [(read, ids[0]), (write, ids[1])];
+
+        let active = Arc::new(AtomicBool::new(true));
+        let guard = PreRunGuard(active.clone());
 
         let f = move || {
-            // Make sure this function is executed only once,
-            // so that the command may be reused with another
-            // Client.
-            for &(fd, id) in fds.take().iter().flatten() {
+            // This runs in the forked child, so it sees `active` as it was
+            // when `cmd` was spawned.
+            if !active.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+
+            for &(fd, id) in &fds {
                 if owns {
                     set_cloexec(fd, false)?;
                 } else if id.is_some() && file_id(fd) == id {
@@ -332,6 +349,8 @@ impl Client {
         };
 
         unsafe { cmd.pre_exec(f) };
+
+        Some(guard)
     }
 
     pub fn available(&self) -> io::Result<usize> {
@@ -352,6 +371,16 @@ impl Client {
     pub fn set_blocking(&self) -> io::Result<()> {
         set_blocking(self.read.as_raw_fd())?;
         set_blocking(self.write.as_raw_fd())
+    }
+}
+
+/// Turns off the `pre_exec` hook [`Client::pre_run`] added when dropped.
+#[derive(Debug)]
+pub struct PreRunGuard(Arc<AtomicBool>);
+
+impl Drop for PreRunGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 

@@ -89,3 +89,8 @@ harness = false
 name = "inherited-cloexec"
 path = "tests/inherited-cloexec.rs"
 harness = false
+
+[[test]]
+name = "configure-lifetime"
+path = "tests/configure-lifetime.rs"
+harness = false
