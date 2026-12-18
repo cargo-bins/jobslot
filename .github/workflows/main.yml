@@ -9,6 +9,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
+permissions: {}
+
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
 
@@ -25,10 +27,14 @@ jobs:
         rust: [stable, beta, nightly]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
-          rustup toolchain add ${{ matrix.rust }} --no-self-update
-          rustup default ${{ matrix.rust }}
+          rustup toolchain add "$RUST" --no-self-update
+          rustup default "$RUST"
+        env:
+          RUST: ${{ matrix.rust }}
       - name: Create Cargo.lock
         run: cargo update
       - uses: Swatinem/rust-cache@v2
@@ -50,6 +56,8 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain add stable --no-self-update --component clippy
@@ -64,6 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain add stable --no-self-update --component rustfmt
@@ -74,6 +84,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain add stable --no-self-update --target wasm32-wasip1
