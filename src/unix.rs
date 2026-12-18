@@ -157,6 +157,13 @@ impl Client {
         let read = read.parse().ok()?;
         let write = write.parse().ok()?;
 
+        // A negative fd means the jobserver is disabled for this process,
+        // see GNU make's manual, "POSIX Jobserver Interaction". -1 isn't even
+        // a valid `File`.
+        if read < 0 || write < 0 {
+            return None;
+        }
+
         let creation_arg = ClientCreationArg::Fds { read, write };
 
         let read = ManuallyDrop::new(File::from_raw_fd(read));
@@ -503,4 +510,16 @@ fn is_ready(revents: libc::c_short) -> io::Result<bool> {
 
 fn open_file_rw(file: &Path) -> io::Result<File> {
     fs::OpenOptions::new().read(true).write(true).open(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+
+    #[test]
+    fn negative_fds_disable_the_jobserver() {
+        for var in ["-1,-1", "-2,-2", "0,-1", "-1,1"] {
+            assert!(unsafe { Client::open(var.as_bytes()) }.is_none(), "{}", var);
+        }
+    }
 }
