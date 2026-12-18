@@ -503,10 +503,8 @@ impl Client {
     {
         #[cfg(unix)]
         let mut cmd = cmd;
-        // Only children spawned by `f` get the fds: it's dropped after `f`
-        // returns or unwinds.
         #[cfg(unix)]
-        let _pre_run_guard = self.0.inner.pre_run(&mut cmd);
+        self.0.inner.pre_run(&mut cmd, self.0.clone());
 
         let arg = self.0.inner.string_arg();
         // Older implementations of make use `--jobserver-fds` and newer

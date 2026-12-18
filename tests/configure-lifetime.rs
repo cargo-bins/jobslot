@@ -1,7 +1,7 @@
 //! A command configured by `Client::configure_and_run` keeps its `pre_exec`
 //! hook after `configure_and_run` returns. Spawning it again, even after the
-//! client is dropped and its fd numbers are reused for unrelated files, must
-//! neither leak those files into the child nor fail.
+//! client is dropped and other files are opened, must still pass the
+//! jobserver, never an unrelated file under its fd numbers, and not fail.
 
 #[cfg(unix)]
 fn main() {
@@ -60,17 +60,22 @@ fn main() {
         .unwrap();
     assert_eq!(first, "token");
 
-    // Spawned again with the fd numbers now naming unrelated files.
+    // The command keeps the jobserver alive: spawned again after the client
+    // is dropped and files are opened, it still gets the jobserver, and the
+    // files didn't take its fd numbers.
     drop(client);
     let files = [File::open(&canary).unwrap(), File::open(&canary).unwrap()];
-    let fds = format!("{},{}", files[0].as_raw_fd(), files[1].as_raw_fd());
     let env = cmd.get_envs().find(|(name, _)| *name == "JOBSLOT_TEST_FDS");
-    assert_eq!(env.unwrap().1.unwrap(), &*fds, "the numbers weren't reused");
-    assert_eq!(output(&mut cmd), "closed");
-
-    // Spawned again with the fd numbers closed.
-    drop(files);
-    assert_eq!(output(&mut cmd), "closed");
+    let fds = env.unwrap().1.unwrap().to_str().unwrap().to_owned();
+    for file in &files {
+        assert!(
+            !fds.split(',').any(|fd| fd == file.as_raw_fd().to_string()),
+            "a file took a jobserver fd number"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(output(&mut cmd), "token");
+    }
 }
 
 #[cfg(not(unix))]
