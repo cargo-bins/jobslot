@@ -16,13 +16,13 @@
 //! Starting from GNU `make` version 4.4, named pipe becomes the default way
 //! in communication on Unix, which is supported by this crate.
 //!
-//! However, [`Client::configure_and_run`] and [`Client::configure_make_and_run`]
+//! However, [`Client::configure`] and [`Client::configure_make`]
 //! still use the old syntax to keep backwards compatibility with existing
 //! programs, e.g. make < 4.4.
 //!
 //! To create a new fifo on unix, use [`Client::new_with_fifo`] and to use it
-//! for spawning process, use [`Client::configure_and_run_with_fifo`] or
-//! [`Client::configure_make_and_run_with_fifo`].
+//! for spawning process, use [`Client::configure_with_fifo`] or
+//! [`Client::configure_make_with_fifo`].
 //!
 //! The jobserver protocol in `make` also dictates when tokens are acquired to
 //! run child work, and clients using this crate should take care to implement
@@ -67,11 +67,10 @@
 //!
 //! ```
 //! use std::process::Command;
-//! use jobslot::Client;
+//! use jobslot::{Client, CommandExt};
 //!
 //! let client = Client::new(4).expect("failed to create jobserver");
-//! let mut cmd = Command::new("make");
-//! let child = client.configure_and_run(&mut cmd, |cmd| cmd.spawn()).unwrap();
+//! let child = Command::new("make").make_jobserver(&client).spawn().unwrap();
 //! ```
 //!
 //! ## Features
@@ -81,13 +80,12 @@
 //!
 //!    ```
 //!    use tokio::process::Command;
-//!    use jobslot::Client;
+//!    use jobslot::{Client, CommandExt};
 //!
 //!    # #[tokio::main]
 //!    # async fn main() {
 //!    let client = Client::new(4).expect("failed to create jobserver");
-//!    let mut cmd = Command::new("make");
-//!    let child = client.configure_and_run(&mut cmd, |cmd| cmd.spawn()).unwrap();
+//!    let child = Command::new("make").make_jobserver(&client).spawn().unwrap();
 //!    # }
 //!    ```
 //!
@@ -124,7 +122,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
 
 use cfg_if::cfg_if;
-use scopeguard::{guard, ScopeGuard};
+use scopeguard::guard;
 
 cfg_if! {
     if #[cfg(unix)] {
@@ -237,27 +235,32 @@ impl<T: Command> Command for &mut T {
     }
 }
 
-/// Returns RAII to ensure env_remove is called on unwinding
-fn setup_envs<'a, Cmd>(
-    mut cmd: Cmd,
-    envs: &'a [&'a str],
-    value: &ffi::OsStr,
-) -> ScopeGuard<Cmd, impl FnOnce(Cmd) + 'a>
-where
-    Cmd: Command,
-{
-    // Setup env
+const CARGO_ENVS: &[&str] = &["CARGO_MAKEFLAGS"];
+const MAKE_ENVS: &[&str] = &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+
+fn set_envs<Cmd: Command>(cmd: &mut Cmd, envs: &[&str], value: &ffi::OsStr) {
     for env in envs {
         cmd.env(env, value);
     }
-
-    // Use RAII to ensure env_remove is called on unwinding
-    guard(cmd, move |mut cmd| {
-        for env in envs {
-            cmd.env_remove(env);
-        }
-    })
 }
+
+/// Configures a [`Command`] to give the processes it spawns access to a
+/// jobserver, like [`Client::configure`] and [`Client::configure_make`].
+pub trait CommandExt: Command + Sized {
+    /// Same as [`Client::configure`].
+    fn jobserver(&mut self, client: &Client) -> &mut Self {
+        client.configure(self);
+        self
+    }
+
+    /// Same as [`Client::configure_make`].
+    fn make_jobserver(&mut self, client: &Client) -> &mut Self {
+        client.configure_make(self);
+        self
+    }
+}
+
+impl<T: Command> CommandExt for T {}
 
 #[derive(Debug)]
 struct ClientInner {
@@ -320,8 +323,8 @@ impl Client {
     }
 
     /// Same as [`Client::new`] except that it will create a named fifo on
-    /// unix so that you can use [`Client::configure_and_run_with_fifo`] or
-    /// [`Client::configure_make_and_run_with_fifo`] to pass the fifo
+    /// unix so that you can use [`Client::configure_with_fifo`] or
+    /// [`Client::configure_make_with_fifo`] to pass the fifo
     /// instead of fds.
     pub fn new_with_fifo(limit: usize) -> io::Result<Self> {
         #[cfg(unix)]
@@ -352,7 +355,7 @@ impl Client {
     ///
     /// Note that the created `Client` is not automatically inherited into
     /// spawned child processes from this program. Manual usage of the
-    /// [`Client::configure_and_run`] or [`Client::configure_make_and_run`]
+    /// [`Client::configure`] or [`Client::configure_make`]
     /// function is required for a child process to have access to a job server.
     ///
     /// # Return value
@@ -453,74 +456,48 @@ impl Client {
         self.0.inner.available()
     }
 
-    /// Configures a child process to have access to this client's jobserver as
-    /// well and run the `f` which spawns the process.
+    /// Configures `cmd` so that the processes it spawns have access to this
+    /// client's jobserver.
     ///
-    /// NOTE that you have to spawn the process inside `f`, otherwise the jobserver
-    /// would not be inherited.
+    /// This is required for a child process to inherit the jobserver. If
+    /// `cmd` is not configured, then `Client::from_env` will return `None` in
+    /// the child process (or the equivalent of `Child::from_env` that `make`
+    /// uses).
     ///
-    /// This function is required to be called to ensure that a jobserver is
-    /// properly inherited to a child process. If this function is *not* called
-    /// then this `Client` will not be accessible in the child process. In other
-    /// words, if not called, then `Client::from_env` will return `None` in the
-    /// child process (or the equivalent of `Child::from_env` that `make` uses).
+    /// The configuration stays on `cmd`, so every process it spawns gets the
+    /// jobserver, however often and however late it is spawned.
     ///
     /// ## Environment variables
     ///
     /// This function only sets up `CARGO_MAKEFLAGS`, which is used by
-    /// `cargo`.
+    /// `cargo`. [`Client::configure_make`] also sets up the ones `make` uses.
     ///
     /// ## Platform-specific behavior
     ///
     /// On Unix and Windows this will clobber the `CARGO_MAKEFLAGS` environment
-    /// variables for the child process, and on Unix this will also allow the
-    /// two file descriptors for this client to be inherited to the child.
+    /// variable for the child process. On Unix, for a jobserver created by
+    /// [`Client::new`], this also lets the two file descriptors of this
+    /// client be inherited by the child, and `cmd` keeps them open for as long
+    /// as it lives, even after every `Client` is dropped. On Windows, `cmd`
+    /// does not keep the semaphore alive: keep a `Client` until the children
+    /// are spawned.
     ///
     /// On platforms other than Unix and Windows this panics.
-    pub fn configure_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, &["CARGO_MAKEFLAGS"])
+    pub fn configure<Cmd: Command>(&self, cmd: &mut Cmd) {
+        self.configure_inner(cmd, CARGO_ENVS)
     }
 
-    /// Same as [`Client::configure_and_run`] except that it sets up environment
-    /// variables `CARGO_MAKEFLAGS`, `MAKEFLAGS` and `MFLAGS`, which is used by
-    /// `cargo` and `make`.
-    pub fn configure_make_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_inner(cmd, f, &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"])
+    /// Same as [`Client::configure`] except that it sets up environment
+    /// variables `CARGO_MAKEFLAGS`, `MAKEFLAGS` and `MFLAGS`, which are used
+    /// by `cargo` and `make`.
+    pub fn configure_make<Cmd: Command>(&self, cmd: &mut Cmd) {
+        self.configure_inner(cmd, MAKE_ENVS)
     }
 
-    fn configure_and_run_inner<Cmd, F, R>(&self, cmd: Cmd, f: F, envs: &[&str]) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        #[cfg(unix)]
-        let mut cmd = cmd;
-        #[cfg(unix)]
-        self.0.inner.pre_run(&mut cmd, self.0.clone());
-
-        let arg = self.0.inner.string_arg();
-        // Older implementations of make use `--jobserver-fds` and newer
-        // implementations use `--jobserver-auth`, pass both to try to catch
-        // both implementations.
-        let value = format!("-j --jobserver-fds={0} --jobserver-auth={0}", arg);
-
-        let mut cmd = setup_envs(cmd, envs, ffi::OsStr::new(&value));
-
-        f(&mut cmd)
-    }
-
-    /// Same as [`Client::configure_and_run`] except that it tries to pass
+    /// Same as [`Client::configure`] except that it tries to pass
     /// `--jobserver-auth=fifo:/path/to/fifo` to pass path to fifo instead of
     /// fds and it does not pass `--jobserver-fds=r,w` on unix and will
-    /// fallback to [`Client::configure_and_run`] if the client is not
+    /// fallback to [`Client::configure`] if the client is not
     /// created using [`Client::new_with_fifo`] or [`Client::from_env`]
     /// with `CARGO_MAKEFLAGS`/`MAKEFLAGS`/`MFLAGS` containing
     /// `--jobserver-auth=fifo:/path/to/fifo`.
@@ -535,35 +512,31 @@ impl Client {
     /// Using this method does provide better performance since it doesn't need
     /// to register a `pre_exec` callback to run in the new process
     /// and thus can use vfork + exec for better performance.
-    pub fn configure_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_with_fifo_inner(cmd, f, &["CARGO_MAKEFLAGS"])
+    pub fn configure_with_fifo<Cmd: Command>(&self, cmd: &mut Cmd) {
+        self.configure_with_fifo_inner(cmd, CARGO_ENVS)
     }
 
-    /// Same as [`Client::configure_and_run_with_fifo`] except that it sets up
+    /// Same as [`Client::configure_with_fifo`] except that it sets up
     /// environment variables `CARGO_MAKEFLAGS`, `MAKEFLAGS` and `MFLAGS`,
-    /// which is used by `cargo` and `make`.
-    pub fn configure_make_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
-        self.configure_and_run_with_fifo_inner(cmd, f, &["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"])
+    /// which are used by `cargo` and `make`.
+    pub fn configure_make_with_fifo<Cmd: Command>(&self, cmd: &mut Cmd) {
+        self.configure_with_fifo_inner(cmd, MAKE_ENVS)
     }
 
-    fn configure_and_run_with_fifo_inner<Cmd, F, R>(
-        &self,
-        cmd: Cmd,
-        f: F,
-        envs: &[&str],
-    ) -> io::Result<R>
-    where
-        Cmd: Command,
-        F: FnOnce(&mut Cmd) -> io::Result<R>,
-    {
+    fn configure_inner<Cmd: Command>(&self, cmd: &mut Cmd, envs: &[&str]) {
+        #[cfg(unix)]
+        self.0.inner.pre_run(cmd, &self.0);
+
+        let arg = self.0.inner.string_arg();
+        // Older implementations of make use `--jobserver-fds` and newer
+        // implementations use `--jobserver-auth`, pass both to try to catch
+        // both implementations.
+        let value = format!("-j --jobserver-fds={0} --jobserver-auth={0}", arg);
+
+        set_envs(cmd, envs, ffi::OsStr::new(&value));
+    }
+
+    fn configure_with_fifo_inner<Cmd: Command>(&self, cmd: &mut Cmd, envs: &[&str]) {
         #[cfg(unix)]
         {
             if let Some(path) = self.0.inner.get_fifo() {
@@ -575,13 +548,90 @@ impl Client {
                 value.push(prefix);
                 value.push(path);
 
-                let mut cmd = setup_envs(cmd, envs, &value);
-
-                return f(&mut cmd);
+                return set_envs(cmd, envs, &value);
             }
         }
 
-        self.configure_and_run_inner(cmd, f, envs)
+        self.configure_inner(cmd, envs)
+    }
+
+    /// Configures `cmd` like [`Client::configure`], runs `f`, which should
+    /// spawn the process, then removes the environment variables again.
+    #[deprecated(
+        since = "0.2.27",
+        note = "use `Client::configure` or `CommandExt::jobserver` and spawn the command"
+    )]
+    pub fn configure_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
+    where
+        Cmd: Command,
+        F: FnOnce(&mut Cmd) -> io::Result<R>,
+    {
+        self.configure_and_run_inner(cmd, f, CARGO_ENVS, Self::configure_inner)
+    }
+
+    /// Same as [`Client::configure_and_run`] but configures like
+    /// [`Client::configure_make`].
+    #[deprecated(
+        since = "0.2.27",
+        note = "use `Client::configure_make` or `CommandExt::make_jobserver` and spawn the command"
+    )]
+    pub fn configure_make_and_run<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
+    where
+        Cmd: Command,
+        F: FnOnce(&mut Cmd) -> io::Result<R>,
+    {
+        self.configure_and_run_inner(cmd, f, MAKE_ENVS, Self::configure_inner)
+    }
+
+    /// Same as [`Client::configure_and_run`] but configures like
+    /// [`Client::configure_with_fifo`].
+    #[deprecated(
+        since = "0.2.27",
+        note = "use `Client::configure_with_fifo` and spawn the command"
+    )]
+    pub fn configure_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
+    where
+        Cmd: Command,
+        F: FnOnce(&mut Cmd) -> io::Result<R>,
+    {
+        self.configure_and_run_inner(cmd, f, CARGO_ENVS, Self::configure_with_fifo_inner)
+    }
+
+    /// Same as [`Client::configure_and_run`] but configures like
+    /// [`Client::configure_make_with_fifo`].
+    #[deprecated(
+        since = "0.2.27",
+        note = "use `Client::configure_make_with_fifo` and spawn the command"
+    )]
+    pub fn configure_make_and_run_with_fifo<Cmd, F, R>(&self, cmd: Cmd, f: F) -> io::Result<R>
+    where
+        Cmd: Command,
+        F: FnOnce(&mut Cmd) -> io::Result<R>,
+    {
+        self.configure_and_run_inner(cmd, f, MAKE_ENVS, Self::configure_with_fifo_inner)
+    }
+
+    fn configure_and_run_inner<Cmd, F, R>(
+        &self,
+        mut cmd: Cmd,
+        f: F,
+        envs: &[&str],
+        configure: fn(&Self, &mut Cmd, &[&str]),
+    ) -> io::Result<R>
+    where
+        Cmd: Command,
+        F: FnOnce(&mut Cmd) -> io::Result<R>,
+    {
+        configure(self, &mut cmd, envs);
+
+        // Use RAII to ensure env_remove is called on unwinding
+        let mut cmd = guard(cmd, move |mut cmd| {
+            for env in envs {
+                cmd.env_remove(env);
+            }
+        });
+
+        f(&mut cmd)
     }
 
     /// Blocks the current thread until a token is acquired.

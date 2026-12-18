@@ -1,28 +1,35 @@
-//! A command configured by `Client::configure_and_run` keeps its `pre_exec`
-//! hook after `configure_and_run` returns. Spawning it again, even after the
-//! client is dropped and other files are opened, must still pass the
-//! jobserver, never an unrelated file under its fd numbers, and not fail.
+//! A command configured by `Client::configure` keeps the jobserver: spawned
+//! again and again, even after the client is dropped and other files are
+//! opened, its children still get the jobserver, never an unrelated file
+//! under its fd numbers.
 
 #[cfg(unix)]
 fn main() {
     use std::{env, fs::File, os::unix::io::AsRawFd, process::Command};
 
-    fn read_byte(fd: libc::c_int) -> Option<u8> {
-        let mut byte = 0u8;
-        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
-        (n == 1).then_some(byte)
+    use jobslot::CommandExt;
+
+    /// The jobserver fds named in `flags`.
+    fn named_fds(flags: &str) -> (libc::c_int, libc::c_int) {
+        let fds = flags
+            .split_whitespace()
+            .find_map(|arg| arg.strip_prefix("--jobserver-auth="))
+            .unwrap();
+        let (read, write) = fds.split_once(',').unwrap();
+        (read.parse().unwrap(), write.parse().unwrap())
     }
 
-    if let Some(fds) = env::var_os("JOBSLOT_TEST_FDS") {
-        let (read, write) = fds.to_str().unwrap().split_once(',').unwrap();
-        let (read, write) = (read.parse().unwrap(), write.parse().unwrap());
-        match read_byte(read) {
-            Some(b'|') => {
+    if env::var_os("JOBSLOT_TEST_CHILD").is_some() {
+        let (read, write) = named_fds(&env::var("CARGO_MAKEFLAGS").unwrap());
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(read, (&mut byte as *mut u8).cast(), 1) };
+        match (n, byte) {
+            (1, b'|') => {
                 assert_eq!(unsafe { libc::write(write, b"|".as_ptr().cast(), 1) }, 1);
                 println!("token");
             }
-            Some(_) => println!("leaked"),
-            None => println!("closed"),
+            (1, _) => println!("leaked"),
+            _ => println!("closed"),
         }
         return;
     }
@@ -39,37 +46,22 @@ fn main() {
 
     let client = jobslot::Client::new(1).unwrap();
     let mut cmd = Command::new(env::current_exe().unwrap());
-    let first = client
-        .configure_and_run(&mut cmd, |cmd| {
-            let flags = cmd
-                .get_envs()
-                .find(|(name, _)| *name == "CARGO_MAKEFLAGS")
-                .unwrap()
-                .1
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_owned();
-            let fds = flags
-                .split_whitespace()
-                .find_map(|arg| arg.strip_prefix("--jobserver-auth="))
-                .unwrap();
-            cmd.env("JOBSLOT_TEST_FDS", fds);
-            Ok(output(cmd))
-        })
-        .unwrap();
-    assert_eq!(first, "token");
+    cmd.env("JOBSLOT_TEST_CHILD", "1").jobserver(&client);
+    assert_eq!(output(&mut cmd), "token");
 
-    // The command keeps the jobserver alive: spawned again after the client
-    // is dropped and files are opened, it still gets the jobserver, and the
-    // files didn't take its fd numbers.
     drop(client);
     let files = [File::open(&canary).unwrap(), File::open(&canary).unwrap()];
-    let env = cmd.get_envs().find(|(name, _)| *name == "JOBSLOT_TEST_FDS");
-    let fds = env.unwrap().1.unwrap().to_str().unwrap().to_owned();
+    let flags = cmd
+        .get_envs()
+        .find(|(name, _)| *name == "CARGO_MAKEFLAGS")
+        .unwrap()
+        .1
+        .unwrap();
+    let (read, write) = named_fds(flags.to_str().unwrap());
     for file in &files {
+        let fd = file.as_raw_fd();
         assert!(
-            !fds.split(',').any(|fd| fd == file.as_raw_fd().to_string()),
+            fd != read && fd != write,
             "a file took a jobserver fd number"
         );
     }

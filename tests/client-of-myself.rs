@@ -22,6 +22,8 @@ fn server() {
     cmd.env("I_AM_THE_CLIENT", "1").stdout(Stdio::piped());
 
     let acq = client.acquire().unwrap();
+    // Keeps the deprecated API covered.
+    #[allow(deprecated)]
     let mut child = client
         .configure_and_run(&mut cmd, |cmd| cmd.spawn())
         .unwrap();

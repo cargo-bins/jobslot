@@ -94,7 +94,7 @@ impl Client {
     pub fn string_arg(&self) -> Cow<'_, str> {
         panic!(
             "On this platform there is no cross process jobserver support,
-             so Client::configure_and_run is not supported."
+             so Client::configure is not supported."
         );
     }
 

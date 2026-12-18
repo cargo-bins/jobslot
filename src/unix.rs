@@ -316,7 +316,7 @@ impl Client {
     /// dropped, so the `pre_exec` hook keeps `owner` (the client holding the
     /// fds) alive for as long as `cmd` lives: otherwise the fd numbers could
     /// name unrelated files by then, or nothing at all.
-    pub fn pre_run<Cmd, T>(&self, cmd: &mut Cmd, owner: Arc<T>)
+    pub fn pre_run<Cmd, T>(&self, cmd: &mut Cmd, owner: &Arc<T>)
     where
         Cmd: Command,
         T: Send + Sync + 'static,
@@ -328,6 +328,7 @@ impl Client {
         }
 
         let fds = [self.read.as_raw_fd(), self.write.as_raw_fd()];
+        let owner = owner.clone();
 
         let f = move || {
             let _ = &owner;

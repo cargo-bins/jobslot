@@ -1,7 +1,7 @@
 use std::env;
 use std::process::{Command, Output};
 
-use jobslot::Client;
+use jobslot::{Client, CommandExt};
 
 fn main() {
     if env::var("I_AM_THE_CLIENT").is_ok() {
@@ -16,15 +16,16 @@ fn server() {
     let client = Client::new(1).unwrap();
 
     let mut cmd = Command::new(me);
-    cmd.env("I_AM_THE_CLIENT", "1");
+    cmd.env("I_AM_THE_CLIENT", "1").jobserver(&client);
+    // On Windows, the command can't keep the semaphore alive.
+    #[cfg(unix)]
+    drop(client);
 
     let Output {
         status,
         stdout: _stdout,
         stderr,
-    } = client
-        .configure_and_run(&mut cmd, |cmd| cmd.output())
-        .unwrap();
+    } = cmd.output().unwrap();
 
     assert!(status.success(), "{:#?}", String::from_utf8_lossy(&stderr));
     assert_eq!(&*stderr, b"hello!\n");
