@@ -20,6 +20,18 @@ fn get_try_acquire_client(client: Client) -> TryAcquireClient {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn limit_beyond_pipe_capacity() {
+    // More tokens than the pipe holds: an error, not a hang.
+    let limit = 1 << 20;
+    for client in [Client::new(limit), Client::new_with_fifo(limit)] {
+        let err = client.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("capacity"), "{}", err);
+    }
+}
+
 #[tokio::test]
 async fn server_smoke() {
     let c = Client::new(1).unwrap();

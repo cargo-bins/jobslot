@@ -26,9 +26,7 @@ enum ClientCreationArg {
 
 #[derive(Debug)]
 pub struct Client {
-    /// This fd is set to be nonblocking
     read: File,
-    /// This fd is set to be blocking
     write: File,
     creation_arg: ClientCreationArg,
     /// If the Client owns the fifo, then we should remove it on drop.
@@ -42,7 +40,6 @@ pub struct Acquired {
 
 impl Client {
     pub fn new(limit: usize) -> io::Result<Self> {
-        // Create nonblocking and cloexec pipes
         let pipes = create_pipe()?;
 
         let mut client = unsafe { Self::from_fds(pipes[0], pipes[1]) };
@@ -108,22 +105,33 @@ impl Client {
         ))
     }
 
-    fn init(&self, mut limit: usize) -> io::Result<()> {
+    fn init(&self, limit: usize) -> io::Result<()> {
         // I don't think the character written here matters, but I could be
         // wrong!
         const BUFFER: [u8; 128] = [b'|'; 128];
 
-        while limit > 0 {
-            let n = limit.min(BUFFER.len());
+        // Write without blocking, so that a limit beyond the pipe's capacity
+        // returns an error instead of blocking forever: nothing reads from
+        // the pipe yet.
+        set_nonblocking(self.write.as_raw_fd())?;
 
-            // Use nonblocking write here so that if the pipe
-            // would block, then return err instead of blocking
-            // the entire process forever.
-            (&self.write).write_all(&BUFFER[..n])?;
-            limit -= n;
+        let mut left = limit;
+        while left > 0 {
+            let n = left.min(BUFFER.len());
+            (&self.write).write_all(&BUFFER[..n]).map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(
+                        err.kind(),
+                        format!("limit {} is beyond the jobserver pipe's capacity", limit),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            left -= n;
         }
 
-        Ok(())
+        set_blocking(self.write.as_raw_fd())
     }
 
     pub unsafe fn open(var: &[u8]) -> Option<Self> {
@@ -410,7 +418,7 @@ impl Drop for Client {
 
 // start of syscalls
 
-/// Return fds that are nonblocking and cloexec
+/// Return fds that are cloexec
 fn create_pipe() -> io::Result<[RawFd; 2]> {
     let mut pipes = [0; 2];
 
