@@ -298,8 +298,9 @@ impl JobserverConfig {
     /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
     ///
     /// The child then shares the open fifo with this process, including
-    /// `O_NONBLOCK`, so it is as unsafe as [`Client::new`] with a
-    /// [`TryAcquireClient`]: make < 4.4 breaks if it gets nonblocking fds.
+    /// `O_NONBLOCK`. [`Client::into_try_acquire_client`] doesn't refuse a
+    /// fifo client, so don't hold a [`TryAcquireClient`] while children that
+    /// may run make < 4.4 are running: it breaks if it gets nonblocking fds.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -557,7 +558,8 @@ impl Client {
     ///
     /// If `config` sets no environment variable, this does nothing.
     ///
-    /// On platforms other than Unix and Windows this panics.
+    /// On platforms other than Unix and Windows this panics, unless `config`
+    /// sets no environment variable.
     pub fn configure<Cmd: Command>(&self, cmd: &mut Cmd, config: &JobserverConfig) {
         if config.envs().next().is_none() {
             return;
@@ -595,6 +597,10 @@ impl Client {
     ///
     /// Once this function is called, on unix, `O_NONBLOCK` will bes et on jobserver
     /// until the last instance of [`TryAcquireClient`] is dropped.
+    ///
+    /// A fifo client isn't refused, but a fifo passed to children as fds
+    /// ([`JobserverConfig::fifo_as_fds`]) shares `O_NONBLOCK` with them just
+    /// like an anonymous pipe, which breaks make < 4.4.
     pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
         #[cfg(unix)]
         return {
