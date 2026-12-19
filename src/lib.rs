@@ -256,19 +256,19 @@ pub struct JobserverConfig {
 
 impl Default for JobserverConfig {
     fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JobserverConfig {
+    /// Sets only `CARGO_MAKEFLAGS` and passes a fifo by its path.
+    pub const fn new() -> Self {
         Self {
             cargo: true,
             make: false,
             envs: Vec::new(),
             fifo_as_fds: false,
         }
-    }
-}
-
-impl JobserverConfig {
-    /// Same as [`JobserverConfig::default`].
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Whether to set `CARGO_MAKEFLAGS`, which `cargo` reads. On by default.
@@ -285,7 +285,7 @@ impl JobserverConfig {
     }
 
     /// Also sets the environment variable `name`.
-    pub fn env(mut self, name: impl Into<ffi::OsString>) -> Self {
+    pub fn extra_env(mut self, name: impl Into<ffi::OsString>) -> Self {
         self.envs.push(name.into());
         self
     }
@@ -296,6 +296,10 @@ impl JobserverConfig {
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
     /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
+    ///
+    /// The child then shares the open fifo with this process, including
+    /// `O_NONBLOCK`, so it is as unsafe as [`Client::new`] with a
+    /// [`TryAcquireClient`]: make < 4.4 breaks if it gets nonblocking fds.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -546,13 +550,18 @@ impl Client {
     /// lives, even after every `Client` is dropped. That needs a `pre_exec`
     /// hook, so `Command` can't use `posix_spawn`.
     ///
-    /// `cmd` does not keep a fifo created by [`Client::new_with_fifo`] (which
-    /// is removed when the last `Client` is dropped) or a Windows semaphore
-    /// alive: keep a `Client` until the children no longer need the
-    /// jobserver.
+    /// `cmd` does not keep a fifo passed by its path (the default for
+    /// [`Client::new_with_fifo`], whose fifo is removed when the last `Client`
+    /// is dropped) or a Windows semaphore alive: keep a `Client` until the
+    /// children no longer need the jobserver.
+    ///
+    /// If `config` sets no environment variable, this does nothing.
     ///
     /// On platforms other than Unix and Windows this panics.
     pub fn configure<Cmd: Command>(&self, cmd: &mut Cmd, config: &JobserverConfig) {
+        if config.envs().next().is_none() {
+            return;
+        }
         let value = self.0.inner.configure(cmd, &self.0, config.fifo_as_fds);
         for env in config.envs() {
             cmd.env(env, &value);

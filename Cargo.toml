@@ -85,6 +85,11 @@ path = "tests/make-as-a-client.rs"
 harness = false
 
 [[test]]
+name = "make-as-a-client-fifo"
+path = "tests/make-as-a-client-fifo.rs"
+harness = false
+
+[[test]]
 name = "configure-lifetime"
 path = "tests/configure-lifetime.rs"
 harness = false
