@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/cargo-bins/jobslot/compare/v0.2.26...v0.3.0) - 2026-12-19
+
+### Added
+
+- [**breaking**] replace configure_and_run with Client::configure + JobserverConfig, port upstream jobserver-rs fixes ([#108](https://github.com/cargo-bins/jobslot/pull/108))
+
 ## [0.2.26](https://github.com/cargo-bins/jobslot/compare/v0.2.25...v0.2.26) - 2026-12-16
 
 ### Fixed
