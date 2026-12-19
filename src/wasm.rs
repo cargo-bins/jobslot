@@ -1,7 +1,7 @@
 use std::{
-    borrow::Cow,
+    ffi::OsString,
     io,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker},
 };
 
@@ -91,10 +91,15 @@ impl Client {
         Ok(())
     }
 
-    pub fn string_arg(&self) -> Cow<'_, str> {
+    pub fn configure<Cmd, T>(
+        &self,
+        _cmd: &mut Cmd,
+        _owner: &Arc<T>,
+        _fifo_as_fds: bool,
+    ) -> OsString {
         panic!(
             "On this platform there is no cross process jobserver support,
-             so Client::configure_and_run is not supported."
+             so Client::configure is not supported."
         );
     }
 

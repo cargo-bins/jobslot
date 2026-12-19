@@ -1,12 +1,12 @@
 use std::{
-    borrow::Cow,
     convert::TryInto,
-    ffi::CString,
+    ffi::{CString, OsString},
     fmt::Write,
     io,
     mem::MaybeUninit,
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
     ptr,
+    sync::Arc,
 };
 
 use windows_sys::Win32::{
@@ -166,8 +166,15 @@ impl Client {
         }
     }
 
-    pub fn string_arg(&self) -> Cow<'_, str> {
-        Cow::Borrowed(&self.name)
+    /// Returns the `MAKEFLAGS` value that tells children how to reach this
+    /// jobserver: they open the semaphore by its name.
+    pub fn configure<Cmd, T>(
+        &self,
+        _cmd: &mut Cmd,
+        _owner: &Arc<T>,
+        _fifo_as_fds: bool,
+    ) -> OsString {
+        format!("-j --jobserver-fds={0} --jobserver-auth={0}", self.name).into()
     }
 
     pub fn available(&self) -> io::Result<usize> {

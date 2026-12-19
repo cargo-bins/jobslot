@@ -1,13 +1,13 @@
 use std::{
-    borrow::Cow,
     convert::TryInto,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write},
     mem::{ManuallyDrop, MaybeUninit},
     os::unix::{ffi::OsStrExt, prelude::*},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use libc::c_int;
@@ -22,9 +22,7 @@ enum ClientCreationArg {
 
 #[derive(Debug)]
 pub struct Client {
-    /// This fd is set to be nonblocking
     read: File,
-    /// This fd is set to be blocking
     write: File,
     creation_arg: ClientCreationArg,
     /// If the Client owns the fifo, then we should remove it on drop.
@@ -38,7 +36,6 @@ pub struct Acquired {
 
 impl Client {
     pub fn new(limit: usize) -> io::Result<Self> {
-        // Create nonblocking and cloexec pipes
         let pipes = create_pipe()?;
 
         let mut client = unsafe { Self::from_fds(pipes[0], pipes[1]) };
@@ -104,22 +101,33 @@ impl Client {
         ))
     }
 
-    fn init(&self, mut limit: usize) -> io::Result<()> {
+    fn init(&self, limit: usize) -> io::Result<()> {
         // I don't think the character written here matters, but I could be
         // wrong!
         const BUFFER: [u8; 128] = [b'|'; 128];
 
-        while limit > 0 {
-            let n = limit.min(BUFFER.len());
+        // Write without blocking, so that a limit beyond the pipe's capacity
+        // returns an error instead of blocking forever: nothing reads from
+        // the pipe yet.
+        set_nonblocking(self.write.as_raw_fd())?;
 
-            // Use nonblocking write here so that if the pipe
-            // would block, then return err instead of blocking
-            // the entire process forever.
-            (&self.write).write_all(&BUFFER[..n])?;
-            limit -= n;
+        let mut left = limit;
+        while left > 0 {
+            let n = left.min(BUFFER.len());
+            (&self.write).write_all(&BUFFER[..n]).map_err(|err| {
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(
+                        err.kind(),
+                        format!("limit {} is beyond the jobserver pipe's capacity", limit),
+                    )
+                } else {
+                    err
+                }
+            })?;
+            left -= n;
         }
 
-        Ok(())
+        set_blocking(self.write.as_raw_fd())
     }
 
     pub unsafe fn open(var: &[u8]) -> Option<Self> {
@@ -152,6 +160,13 @@ impl Client {
 
         let read = read.parse().ok()?;
         let write = write.parse().ok()?;
+
+        // A negative fd means the jobserver is disabled for this process,
+        // see GNU make's manual, "POSIX Jobserver Interaction". -1 isn't even
+        // a valid `File`.
+        if read < 0 || write < 0 {
+            return None;
+        }
 
         let creation_arg = ClientCreationArg::Fds { read, write };
 
@@ -278,13 +293,6 @@ impl Client {
         }
     }
 
-    pub fn string_arg(&self) -> Cow<'_, str> {
-        Cow::Owned(match &self.creation_arg {
-            ClientCreationArg::Fifo(path) => format!("fifo:{}", path.display()),
-            ClientCreationArg::Fds { read, write } => format!("{},{}", read, write),
-        })
-    }
-
     pub fn get_fifo(&self) -> Option<&Path> {
         if let ClientCreationArg::Fifo(path) = &self.creation_arg {
             Some(path)
@@ -293,31 +301,49 @@ impl Client {
         }
     }
 
-    pub fn pre_run<Cmd>(&self, cmd: &mut Cmd)
+    /// Makes the children `cmd` spawns able to reach this jobserver, and
+    /// returns the `MAKEFLAGS` value that tells them how.
+    ///
+    /// A fifo is passed by its path, unless `fifo_as_fds`. Fds this client
+    /// holds itself are close-on-exec, so a `pre_exec` hook clears that in
+    /// the child. `cmd` may be spawned again later, even after every `Client`
+    /// is dropped, so the hook keeps `owner` (the client holding the fds)
+    /// alive for as long as `cmd` lives: otherwise the fd numbers could name
+    /// unrelated files by then, or nothing at all.
+    pub fn configure<Cmd, T>(&self, cmd: &mut Cmd, owner: &Arc<T>, fifo_as_fds: bool) -> OsString
     where
         Cmd: Command,
+        T: Send + Sync + 'static,
     {
-        if !self.owns || self.get_fifo().is_some() {
-            return;
-        }
-
-        let read = self.read.as_raw_fd();
-        let write = self.write.as_raw_fd();
-
-        let mut fds = Some([read, write]);
-
-        let f = move || {
-            // Make sure this function is executed only once,
-            // so that the command may be reused with another
-            // Client.
-            for fd in fds.take().iter().flatten() {
-                set_cloexec(*fd, false)?;
+        let (read, write, ours) = match &self.creation_arg {
+            ClientCreationArg::Fifo(path) if !fifo_as_fds => {
+                let mut value = OsString::from("-j --jobserver-auth=fifo:");
+                value.push(path.as_os_str());
+                return value;
             }
-
-            Ok(())
+            ClientCreationArg::Fifo(_) => (self.read.as_raw_fd(), self.write.as_raw_fd(), true),
+            // Inherited fds are expected to stay open across exec.
+            ClientCreationArg::Fds { read, write } => (*read, *write, self.owns),
         };
 
-        unsafe { cmd.pre_exec(f) };
+        if ours {
+            let owner = owner.clone();
+            let f = move || {
+                let _ = &owner;
+                set_cloexec(read, false)?;
+                set_cloexec(write, false)
+            };
+            unsafe { cmd.pre_exec(f) };
+        }
+
+        // Older implementations of make use `--jobserver-fds` and newer
+        // implementations use `--jobserver-auth`, pass both to try to catch
+        // both implementations.
+        format!(
+            "-j --jobserver-fds={0},{1} --jobserver-auth={0},{1}",
+            read, write
+        )
+        .into()
     }
 
     pub fn available(&self) -> io::Result<usize> {
@@ -353,33 +379,22 @@ impl Drop for Client {
 
 // start of syscalls
 
-/// Return fds that are nonblocking and cloexec
+/// Return fds that are cloexec
 fn create_pipe() -> io::Result<[RawFd; 2]> {
     let mut pipes = [0; 2];
 
-    // Attempt atomically-create-with-cloexec if we can on Linux,
-    // detected by using the `syscall` function in `libc` to try to work
-    // with as many kernels/glibc implementations as possible.
+    // Atomically-create-with-cloexec on Linux, which has had pipe2 since
+    // 2.6.27, older than any kernel Rust supports.
     #[cfg(target_os = "linux")]
+    cvt(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) })?;
+
+    #[cfg(not(target_os = "linux"))]
     {
-        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        cvt(unsafe { libc::pipe(pipes.as_mut_ptr()) })?;
 
-        static PIPE2_AVAILABLE: AtomicBool = AtomicBool::new(true);
-        if PIPE2_AVAILABLE.load(Relaxed) {
-            match cvt(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) }) {
-                Ok(_) => return Ok(pipes),
-                Err(err) if err.raw_os_error() != Some(libc::ENOSYS) => return Err(err),
-
-                // err.raw_os_error() == Some(libc::ENOSYS)
-                _ => PIPE2_AVAILABLE.store(false, Relaxed),
-            }
-        }
+        set_cloexec(pipes[0], true)?;
+        set_cloexec(pipes[1], true)?;
     }
-
-    cvt(unsafe { libc::pipe(pipes.as_mut_ptr()) })?;
-
-    set_cloexec(pipes[0], true)?;
-    set_cloexec(pipes[1], true)?;
 
     Ok(pipes)
 }
@@ -475,4 +490,16 @@ fn is_ready(revents: libc::c_short) -> io::Result<bool> {
 
 fn open_file_rw(file: &Path) -> io::Result<File> {
     fs::OpenOptions::new().read(true).write(true).open(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+
+    #[test]
+    fn negative_fds_disable_the_jobserver() {
+        for var in ["-1,-1", "-2,-2", "0,-1", "-1,1"] {
+            assert!(unsafe { Client::open(var.as_bytes()) }.is_none(), "{}", var);
+        }
+    }
 }

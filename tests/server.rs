@@ -9,7 +9,7 @@ use std::thread;
 
 #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, TryAcquireClient};
+use jobslot::{Client, JobserverConfig, TryAcquireClient};
 
 fn get_try_acquire_client(client: Client) -> TryAcquireClient {
     match client.into_try_acquire_client() {
@@ -18,6 +18,67 @@ fn get_try_acquire_client(client: Client) -> TryAcquireClient {
         Err(jobslot::IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
         res => res.unwrap(),
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn limit_beyond_pipe_capacity() {
+    // More tokens than the pipe holds: an error, not a hang.
+    let limit = 1 << 20;
+    for client in [Client::new(limit), Client::new_with_fifo(limit)] {
+        let err = client.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("capacity"), "{}", err);
+    }
+}
+
+fn env_of<'a>(cmd: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+    cmd.get_envs().find(|(key, _)| *key == name)?.1
+}
+
+#[test]
+fn config_picks_the_env_vars() {
+    let c = Client::new(1).unwrap();
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new());
+    assert!(env_of(&cmd, "CARGO_MAKEFLAGS").is_some());
+    assert!(env_of(&cmd, "MAKEFLAGS").is_none());
+    assert!(env_of(&cmd, "MFLAGS").is_none());
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new().cargo(false));
+    assert_eq!(cmd.get_envs().count(), 0);
+
+    let mut cmd = Command::new("true");
+    let config = JobserverConfig::new()
+        .cargo(false)
+        .make(true)
+        .extra_env("MY_FLAGS");
+    c.configure(&mut cmd, &config);
+
+    assert!(env_of(&cmd, "CARGO_MAKEFLAGS").is_none());
+    let value = env_of(&cmd, "MAKEFLAGS").unwrap();
+    assert_eq!(env_of(&cmd, "MFLAGS"), Some(value));
+    assert_eq!(env_of(&cmd, "MY_FLAGS"), Some(value));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_passes_fifo_by_path_unless_asked() {
+    let c = Client::new_with_fifo(1).unwrap();
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new());
+    let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
+    assert!(value.starts_with("-j --jobserver-auth=fifo:/"), "{}", value);
+    assert!(!value.contains("--jobserver-fds"), "{}", value);
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(true));
+    let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
+    assert!(!value.contains("fifo:"), "{}", value);
+    assert!(value.contains("--jobserver-auth="), "{}", value);
 }
 
 #[tokio::test]
@@ -128,7 +189,8 @@ bar:
     // token", so we acquire our one token to drain the jobserver, and this
     // should mean that `make` itself never has a second token available to it.
     let _a = c.acquire();
-    let output = c.configure_and_run(&mut cmd, |cmd| cmd.output()).unwrap();
+    c.configure(&mut cmd, &JobserverConfig::new().make(true));
+    let output = cmd.output().unwrap();
     println!(
         "\n\t=== stderr\n\t\t{}",
         String::from_utf8_lossy(&output.stderr).replace('\n', "\n\t\t")
@@ -182,7 +244,8 @@ bar:
 
     // We're leaking one extra token to `make` sort of violating the makefile
     // jobserver protocol. It has the desired effect though.
-    let output = c.configure_and_run(&mut cmd, |cmd| cmd.output()).unwrap();
+    c.configure(&mut cmd, &JobserverConfig::new().make(true));
+    let output = cmd.output().unwrap();
     println!(
         "\n\t=== stderr\n\t\t{}",
         String::from_utf8_lossy(&output.stderr).replace('\n', "\n\t\t")
