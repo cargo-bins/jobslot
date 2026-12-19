@@ -1,7 +1,6 @@
 use std::{
-    borrow::Cow,
     convert::TryInto,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write},
@@ -294,13 +293,6 @@ impl Client {
         }
     }
 
-    pub fn string_arg(&self) -> Cow<'_, str> {
-        Cow::Owned(match &self.creation_arg {
-            ClientCreationArg::Fifo(path) => format!("fifo:{}", path.display()),
-            ClientCreationArg::Fds { read, write } => format!("{},{}", read, write),
-        })
-    }
-
     pub fn get_fifo(&self) -> Option<&Path> {
         if let ClientCreationArg::Fifo(path) = &self.creation_arg {
             Some(path)
@@ -309,37 +301,49 @@ impl Client {
         }
     }
 
-    /// Makes the children `cmd` spawns inherit the jobserver fds named in
-    /// `string_arg`.
+    /// Makes the children `cmd` spawns able to reach this jobserver, and
+    /// returns the `MAKEFLAGS` value that tells them how.
     ///
-    /// `cmd` may be spawned again later, even after every `Client` is
-    /// dropped, so the `pre_exec` hook keeps `owner` (the client holding the
-    /// fds) alive for as long as `cmd` lives: otherwise the fd numbers could
-    /// name unrelated files by then, or nothing at all.
-    pub fn pre_run<Cmd, T>(&self, cmd: &mut Cmd, owner: &Arc<T>)
+    /// A fifo is passed by its path, unless `fifo_as_fds`. Fds this client
+    /// holds itself are close-on-exec, so a `pre_exec` hook clears that in
+    /// the child. `cmd` may be spawned again later, even after every `Client`
+    /// is dropped, so the hook keeps `owner` (the client holding the fds)
+    /// alive for as long as `cmd` lives: otherwise the fd numbers could name
+    /// unrelated files by then, or nothing at all.
+    pub fn configure<Cmd, T>(&self, cmd: &mut Cmd, owner: &Arc<T>, fifo_as_fds: bool) -> OsString
     where
         Cmd: Command,
         T: Send + Sync + 'static,
     {
-        // Inherited fds are expected to stay open across exec, and a fifo is
-        // opened by its path: only the pipe this client created needs a hook.
-        if !self.owns || self.get_fifo().is_some() {
-            return;
-        }
-
-        let fds = [self.read.as_raw_fd(), self.write.as_raw_fd()];
-        let owner = owner.clone();
-
-        let f = move || {
-            let _ = &owner;
-            for fd in fds {
-                set_cloexec(fd, false)?;
+        let (read, write, ours) = match &self.creation_arg {
+            ClientCreationArg::Fifo(path) if !fifo_as_fds => {
+                let mut value = OsString::from("-j --jobserver-auth=fifo:");
+                value.push(path.as_os_str());
+                return value;
             }
-
-            Ok(())
+            ClientCreationArg::Fifo(_) => (self.read.as_raw_fd(), self.write.as_raw_fd(), true),
+            // Inherited fds are expected to stay open across exec.
+            ClientCreationArg::Fds { read, write } => (*read, *write, self.owns),
         };
 
-        unsafe { cmd.pre_exec(f) };
+        if ours {
+            let owner = owner.clone();
+            let f = move || {
+                let _ = &owner;
+                set_cloexec(read, false)?;
+                set_cloexec(write, false)
+            };
+            unsafe { cmd.pre_exec(f) };
+        }
+
+        // Older implementations of make use `--jobserver-fds` and newer
+        // implementations use `--jobserver-auth`, pass both to try to catch
+        // both implementations.
+        format!(
+            "-j --jobserver-fds={0},{1} --jobserver-auth={0},{1}",
+            read, write
+        )
+        .into()
     }
 
     pub fn available(&self) -> io::Result<usize> {

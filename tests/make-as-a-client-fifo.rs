@@ -4,7 +4,7 @@ use std::io::prelude::*;
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 
-use jobslot::Client;
+use jobslot::{Client, JobserverConfig};
 
 fn main() {
     if env::var("_DO_THE_TEST").is_ok() {
@@ -65,7 +65,7 @@ bar:
 
     // We're leaking one extra token to `make` sort of violating the makefile
     // jobserver protocol. It has the desired effect though.
-    c.configure_make_with_fifo(&mut cmd);
+    c.configure(&mut cmd, &JobserverConfig::new().make(true));
     let mut child = cmd.spawn().unwrap();
 
     // We should get both connections as the two programs should be run

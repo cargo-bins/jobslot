@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
-use jobslot::{Client, CommandExt};
+use jobslot::{Client, CommandExt, JobserverConfig};
 
 fn main() {
     if env::var("I_AM_THE_CLIENT").is_ok() {
@@ -22,7 +22,10 @@ fn server() {
     cmd.env("I_AM_THE_CLIENT", "1").stdout(Stdio::piped());
 
     let acq = client.acquire().unwrap();
-    let mut child = cmd.jobserver(&client).spawn().unwrap();
+    let mut child = cmd
+        .configure_jobserver(&client, &JobserverConfig::new())
+        .spawn()
+        .unwrap();
 
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();

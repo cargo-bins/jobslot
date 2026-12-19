@@ -9,7 +9,7 @@ use std::thread;
 
 #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, TryAcquireClient};
+use jobslot::{Client, JobserverConfig, TryAcquireClient};
 
 fn get_try_acquire_client(client: Client) -> TryAcquireClient {
     match client.into_try_acquire_client() {
@@ -30,6 +30,44 @@ fn limit_beyond_pipe_capacity() {
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert!(err.to_string().contains("capacity"), "{}", err);
     }
+}
+
+fn env_of<'a>(cmd: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
+    cmd.get_envs().find(|(key, _)| *key == name)?.1
+}
+
+#[test]
+fn config_picks_the_env_vars() {
+    let c = Client::new(1).unwrap();
+    let mut cmd = Command::new("true");
+    let config = JobserverConfig::new()
+        .cargo(false)
+        .make(true)
+        .env("MY_FLAGS");
+    c.configure(&mut cmd, &config);
+
+    assert!(env_of(&cmd, "CARGO_MAKEFLAGS").is_none());
+    let value = env_of(&cmd, "MAKEFLAGS").unwrap();
+    assert_eq!(env_of(&cmd, "MFLAGS"), Some(value));
+    assert_eq!(env_of(&cmd, "MY_FLAGS"), Some(value));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_passes_fifo_by_path_unless_asked() {
+    let c = Client::new_with_fifo(1).unwrap();
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new());
+    let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
+    assert!(value.starts_with("-j --jobserver-auth=fifo:/"), "{}", value);
+    assert!(!value.contains("--jobserver-fds"), "{}", value);
+
+    let mut cmd = Command::new("true");
+    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(true));
+    let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
+    assert!(!value.contains("fifo:"), "{}", value);
+    assert!(value.contains("--jobserver-auth="), "{}", value);
 }
 
 #[tokio::test]
@@ -140,7 +178,7 @@ bar:
     // token", so we acquire our one token to drain the jobserver, and this
     // should mean that `make` itself never has a second token available to it.
     let _a = c.acquire();
-    c.configure(&mut cmd);
+    c.configure(&mut cmd, &JobserverConfig::new());
     let output = cmd.output().unwrap();
     println!(
         "\n\t=== stderr\n\t\t{}",
@@ -195,7 +233,7 @@ bar:
 
     // We're leaking one extra token to `make` sort of violating the makefile
     // jobserver protocol. It has the desired effect though.
-    c.configure(&mut cmd);
+    c.configure(&mut cmd, &JobserverConfig::new());
     let output = cmd.output().unwrap();
     println!(
         "\n\t=== stderr\n\t\t{}",

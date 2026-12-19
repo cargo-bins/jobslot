@@ -2,7 +2,7 @@ use std::env;
 use std::process::Output;
 use tokio::{process::Command, runtime};
 
-use jobslot::{Client, CommandExt};
+use jobslot::{Client, CommandExt, JobserverConfig};
 
 fn main() {
     if env::var("I_AM_THE_CLIENT").is_ok() {
@@ -24,7 +24,8 @@ fn server() {
     let client = Client::new(1).unwrap();
 
     let mut cmd = Command::new(me);
-    cmd.env("I_AM_THE_CLIENT", "1").jobserver(&client);
+    cmd.env("I_AM_THE_CLIENT", "1")
+        .configure_jobserver(&client, &JobserverConfig::new());
     // On Windows, the command can't keep the semaphore alive.
     #[cfg(unix)]
     drop(client);
