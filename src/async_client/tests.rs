@@ -148,34 +148,52 @@ fn check_dropping_a_waiter(client: Client) {
     }
 }
 
-/// Waking can run any code.
+/// Waking can run any code, and dropping the future there releases its token.
 #[tokio::test]
 async fn future_can_be_dropped_when_it_is_woken() {
     type Acquire = Pin<Box<dyn Future<Output = io::Result<Acquired>> + Send>>;
-    struct DropOnWake(Mutex<Option<Acquire>>);
+    struct DropOnWake {
+        client: Client,
+        acquire: Mutex<Option<Acquire>>,
+        available: mpsc::Sender<usize>,
+    }
     impl Wake for DropOnWake {
         fn wake(self: Arc<Self>) {
-            let acquire = self.0.lock().unwrap().take();
-            drop(acquire);
+            let acquire = self.acquire.lock().unwrap().take();
+            if let Some(acquire) = acquire {
+                drop(acquire);
+                self.available
+                    .send(self.client.available().unwrap())
+                    .unwrap();
+            }
         }
     }
 
     for client in clients(1) {
         let token = client.acquire().unwrap();
 
-        let on_wake = Arc::new(DropOnWake(Mutex::new(None)));
+        let (tx, rx) = mpsc::channel();
+        let on_wake = Arc::new(DropOnWake {
+            client: client.clone(),
+            acquire: Mutex::new(None),
+            available: tx,
+        });
         let waker = Waker::from(on_wake.clone());
         let mut acquire: Acquire = Box::pin(async_client(&client).acquire_owned());
         let poll = acquire.as_mut().poll(&mut Context::from_waker(&waker));
         assert!(poll.is_pending());
-        *on_wake.0.lock().unwrap() = Some(acquire);
+        *on_wake.acquire.lock().unwrap() = Some(acquire);
         drop(token);
 
         let start = Instant::now();
-        while on_wake.0.lock().unwrap().is_some() || client.available().unwrap() != 1 {
+        let available = loop {
+            if let Ok(available) = rx.try_recv() {
+                break available;
+            }
             assert!(start.elapsed() < Duration::from_secs(10), "{:?}", client);
             tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        };
+        assert_eq!(available, 1, "{:?}", client);
     }
 }
 
