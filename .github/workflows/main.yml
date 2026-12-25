@@ -21,10 +21,17 @@ jobs:
         shell: bash
     name: Test
     runs-on: ${{ matrix.os }}
+    # The make tests wait forever if they break. Don't hold the runner for 6 h.
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         rust: [stable, beta, nightly]
+        # macOS runners are scarce, so this is the only job that uses one.
+        include:
+          - os: macos-latest
+            rust: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +46,13 @@ jobs:
         run: cargo update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --all-features
+      # The default make on macOS is 3.81, Homebrew's `gmake` is 4.4 or later.
+      # See make-4.4.yml for the same test on Linux.
+      - name: Test using make 4.4 or later (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install make
+          MAKE=gmake cargo test --all-features
       # Same build as docs.rs, so removed nightly rustdoc features are caught
       - name: Build docs like docs.rs
         if: matrix.rust == 'nightly'
@@ -50,10 +64,15 @@ jobs:
     defaults:
       run:
         shell: bash
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,6 +81,7 @@ jobs:
         run: |
           rustup toolchain add stable --no-self-update --component clippy
           rustup default stable
+          rustup target add "$CARGO_BUILD_TARGET"
       - name: Create Cargo.lock
         run: cargo update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

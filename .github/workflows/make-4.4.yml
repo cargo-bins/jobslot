@@ -17,27 +17,18 @@ env:
 jobs:
   test:
     name: Test using make 4.4 or later
-    runs-on: ${{ matrix.os }}
+    # GNU make 4.4.1, unlike ubuntu-latest's 4.3. main.yml covers macOS.
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
-        # Ubuntu 26.04 and Homebrew ship GNU make 4.4.1, unlike the runners'
-        # default make (4.3 on ubuntu-latest, 3.81 on macOS). Homebrew's is
-        # `gmake`.
-        os: [ubuntu-26.04, macos-latest]
         rust: [stable, beta, nightly]
     defaults:
       run:
         shell: bash
-    env:
-      MAKE: ${{ startsWith(matrix.os, 'macos') && 'gmake' || 'make' }}
     steps:
-      - name: Install GNU make (macOS)
-        if: startsWith(matrix.os, 'macos')
-        run: brew install make
-
       - name: Verify that we are using make 4.4 or later
         run: |
-          version=$("$MAKE" --version | sed -n '1s/^GNU Make //p')
+          version=$(make --version | sed -n '1s/^GNU Make //p')
           echo "GNU make $version"
           awk -F. '{ exit !($1 > 4 || ($1 == 4 && $2 >= 4)) }' <<< "$version"
 
