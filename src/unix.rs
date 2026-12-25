@@ -8,12 +8,14 @@ use std::{
     sync::Arc,
 };
 
-#[cfg(feature = "tokio")]
-use std::os::unix::net::UnixStream;
-
 use libc::c_int;
 
 use crate::{random_u128, Command};
+
+#[cfg(feature = "tokio")]
+mod async_client;
+#[cfg(feature = "tokio")]
+pub use async_client::AsyncClient;
 
 /// The fds children get.
 #[derive(Debug)]
@@ -254,25 +256,6 @@ impl Client {
         }
     }
 
-    /// Returns `None` if `recheck` was signaled or another process took the
-    /// token first.
-    ///
-    /// Without `O_NONBLOCK`, it blocks until the next token in the latter case,
-    /// whether `recheck` is signaled or not. So the thread of `Waiters` can
-    /// outlive all waiters until there is a token, which it releases again.
-    #[cfg(feature = "tokio")]
-    pub fn acquire_or_recheck(&self, recheck: &Recheck) -> io::Result<Option<Acquired>> {
-        let mut fds = [poll_readable(&recheck.wait), poll_readable(&self.read)];
-        poll(&mut fds)?;
-
-        if fds[0].revents != 0 {
-            recheck.clear();
-            Ok(None)
-        } else {
-            self.acquire_allow_interrupts()
-        }
-    }
-
     /// It may block unless `can_try_acquire`.
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         self.acquire_allow_interrupts()
@@ -348,33 +331,6 @@ impl Client {
 
     pub fn can_try_acquire(&self) -> bool {
         self.nonblocking
-    }
-}
-
-/// Makes [`Client::acquire_or_recheck`] return.
-#[cfg(feature = "tokio")]
-#[derive(Debug)]
-pub struct Recheck {
-    signal: UnixStream,
-    wait: UnixStream,
-}
-
-#[cfg(feature = "tokio")]
-impl Recheck {
-    pub fn new() -> io::Result<Self> {
-        let (signal, wait) = UnixStream::pair()?;
-        signal.set_nonblocking(true)?;
-        wait.set_nonblocking(true)?;
-        Ok(Self { signal, wait })
-    }
-
-    pub fn signal(&self) {
-        // If the buffer is full, it is signaled already.
-        let _ = (&self.signal).write(&[0]);
-    }
-
-    fn clear(&self) {
-        let _ = (&self.wait).read(&mut [0; 64]);
     }
 }
 

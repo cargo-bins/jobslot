@@ -1,12 +1,14 @@
 use std::{
     ffi::OsString,
-    future::{poll_fn, Future},
     io, mem,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    task::{Context, Poll, Waker},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    task::Waker,
 };
 
 use crate::Command;
+
+mod async_client;
+pub use async_client::AsyncClient;
 
 #[derive(Debug)]
 pub struct Client {
@@ -62,26 +64,6 @@ impl Client {
         } else {
             state.count -= 1;
             Ok(Some(Acquired(())))
-        }
-    }
-
-    pub fn acquire_async(self: &Arc<Self>) -> impl Future<Output = io::Result<Acquired>> {
-        let client = self.clone();
-        poll_fn(move |cx| client.poll_acquire(cx))
-    }
-
-    fn poll_acquire(&self, cx: &mut Context<'_>) -> Poll<io::Result<Acquired>> {
-        let mut state = self.state();
-
-        if state.count == 0 {
-            // `release` wakes and removes all wakers.
-            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                state.wakers.push(cx.waker().clone());
-            }
-            Poll::Pending
-        } else {
-            state.count -= 1;
-            Poll::Ready(Ok(Acquired(())))
         }
     }
 

@@ -12,9 +12,8 @@ use windows_sys::Win32::{
     },
     System::{
         Threading::{
-            CreateEventA, CreateSemaphoreA, ReleaseSemaphore, SetEvent, WaitForMultipleObjects,
-            WaitForSingleObject, INFINITE, SEMAPHORE_MODIFY_STATE,
-            THREAD_SYNCHRONIZE as SYNCHRONIZE,
+            CreateSemaphoreA, ReleaseSemaphore, WaitForSingleObject, INFINITE,
+            SEMAPHORE_MODIFY_STATE, THREAD_SYNCHRONIZE as SYNCHRONIZE,
         },
         WindowsProgramming::OpenSemaphoreA,
     },
@@ -98,22 +97,6 @@ impl Client {
         }
     }
 
-    /// Returns `None` if `recheck` was signaled. Then no token was taken.
-    pub fn acquire_or_recheck(&self, recheck: &Recheck) -> io::Result<Option<Acquired>> {
-        // If both are signaled, the first one wins: don't take a token that
-        // nobody may need anymore.
-        const ACQUIRED: u32 = WAIT_OBJECT_0 + 1;
-
-        let handles = [recheck.0.as_raw_handle(), self.sem.as_raw_handle()];
-        let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
-
-        match r {
-            WAIT_OBJECT_0 => Ok(None),
-            ACQUIRED => Ok(Some(Acquired)),
-            _ => Err(io::Error::last_os_error()),
-        }
-    }
-
     pub fn can_try_acquire(&self) -> bool {
         true
     }
@@ -164,26 +147,6 @@ impl Client {
         } else {
             Ok(0)
         }
-    }
-}
-
-/// Makes [`Client::acquire_or_recheck`] return.
-#[derive(Debug)]
-pub struct Recheck(OwnedHandle);
-
-impl Recheck {
-    pub fn new() -> io::Result<Self> {
-        // An auto-reset event without a name
-        unsafe {
-            HandleOrNull::from_raw_handle(CreateEventA(ptr::null(), FALSE, FALSE, ptr::null()))
-        }
-        .try_into()
-        .map(Self)
-        .map_err(|_| io::Error::last_os_error())
-    }
-
-    pub fn signal(&self) {
-        unsafe { SetEvent(self.0.as_raw_handle()) };
     }
 }
 

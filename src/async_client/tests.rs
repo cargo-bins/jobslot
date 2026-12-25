@@ -139,7 +139,7 @@ fn check_dropping_a_waiter(client: Client) {
 
 /// Even if nobody releases a token anymore. The thread has a clone of the
 /// client.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[tokio::test]
 async fn thread_ends_without_waiters() {
     for client in clients(0) {

@@ -1,47 +1,22 @@
-#[cfg(unix)]
-use std::fs::File;
-#[cfg(any(unix, windows))]
-use std::sync::Arc;
 use std::{io, ops};
 
-#[cfg(unix)]
-use tokio::io::{unix::AsyncFd, Interest};
-
-#[cfg(any(unix, windows))]
-use crate::waiters::Waiters;
-use crate::{Acquired, Client};
+use crate::{imp, Acquired, Client};
 
 /// Extension of [`Client`] that supports async acquire.
 ///
 /// Any number of tasks can wait for a token on the same `AsyncAcquireClient`,
 /// and any number of `AsyncAcquireClient` can use the same jobserver.
 ///
-/// On Windows, and for a pipe that [`Client::try_acquire`] refuses,
-/// a thread waits for the jobserver while there are tasks that wait for a
-/// token.
+/// For a pipe that [`Client::try_acquire`] refuses, a thread waits for the
+/// jobserver while there are tasks that wait for a token.
 #[derive(Debug)]
-pub struct AsyncAcquireClient {
-    client: Client,
-    #[cfg(any(unix, windows))]
-    wait: Wait,
-}
-
-/// How to wait for a token
-#[cfg(any(unix, windows))]
-#[derive(Debug)]
-enum Wait {
-    /// The fd is a duplicate of the client's, since an fd can be registered
-    /// only once.
-    #[cfg(unix)]
-    Readable(AsyncFd<File>),
-    Thread(Arc<Waiters>),
-}
+pub struct AsyncAcquireClient(imp::AsyncClient);
 
 impl ops::Deref for AsyncAcquireClient {
     type Target = Client;
 
     fn deref(&self) -> &Self::Target {
-        &self.client
+        &self.0.client
     }
 }
 
@@ -53,23 +28,7 @@ impl AsyncAcquireClient {
     /// On unix, this panics if it isn't called in a tokio runtime that has io
     /// enabled.
     pub fn new(client: Client) -> io::Result<Self> {
-        #[cfg(unix)]
-        let wait = if client.0.can_try_acquire() {
-            let read = client.0.read_file().try_clone()?;
-            // SAFETY: `AsyncFd` owns the `File`, and nothing replaces it.
-            let read = unsafe { AsyncFd::register_with_interest(read, Interest::READABLE) }?;
-            Wait::Readable(read)
-        } else {
-            Wait::Thread(Waiters::new(&client.0)?)
-        };
-        #[cfg(windows)]
-        let wait = Wait::Thread(Waiters::new(&client.0)?);
-
-        Ok(Self {
-            client,
-            #[cfg(any(unix, windows))]
-            wait,
-        })
+        imp::AsyncClient::new(client).map(Self)
     }
 
     /// Async version of [`Client::acquire`]
@@ -80,31 +39,7 @@ impl AsyncAcquireClient {
     /// even if nobody polls it. So don't keep one around without polling it:
     /// nobody else can use that token until the future is dropped.
     pub async fn acquire(&self) -> io::Result<Acquired> {
-        let client = &self.client.0;
-
-        if client.can_try_acquire() {
-            if let Some(data) = client.try_acquire()? {
-                return Ok(Acquired::new(&self.client, data));
-            }
-        }
-
-        #[cfg(any(unix, windows))]
-        let data = match &self.wait {
-            #[cfg(unix)]
-            Wait::Readable(read) => loop {
-                let mut ready_guard = read.readable().await?;
-
-                if let Some(data) = client.try_acquire()? {
-                    break data;
-                }
-                ready_guard.clear_ready();
-            },
-            Wait::Thread(waiters) => waiters.acquire().await?,
-        };
-        #[cfg(not(any(unix, windows)))]
-        let data = client.acquire_async().await?;
-
-        Ok(Acquired::new(&self.client, data))
+        self.0.acquire().await
     }
 
     /// Async owned version of [`Client::acquire`]

@@ -78,8 +78,8 @@
 //!
 //! ## Features
 //!
-//!  - tokio: This would enable `AsyncAcquireClient` on unix (it needs no
-//!    feature elsewhere) and support of `tokio::process::Command`.
+//!  - tokio: This would enable `AsyncAcquireClient` on unix (it isn't available
+//!    on Windows) and support of `tokio::process::Command`.
 //!    You would be able to write:
 //!
 //!    ```
@@ -129,25 +129,23 @@ use std::{env, ffi, io, process, sync::Arc};
 
 cfg_select! {
     unix => {
-        #[path = "unix.rs"]
-        mod imp;
+        mod unix;
+        use unix as imp;
     }
     windows => {
-        #[path = "windows.rs"]
-        mod imp;
+        mod windows;
+        use windows as imp;
     }
     _ => {
-        #[path = "wasm.rs"]
-        mod imp;
+        mod wasm;
+        use wasm as imp;
     }
 }
 
-#[cfg(any(feature = "tokio", not(unix)))]
+#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
 mod async_client;
-#[cfg(any(feature = "tokio", not(unix)))]
+#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
 pub use async_client::AsyncAcquireClient;
-#[cfg(any(all(unix, feature = "tokio"), windows))]
-mod waiters;
 
 /// Command that can be accepted by this crate.
 pub trait Command {

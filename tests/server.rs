@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-#[cfg(any(feature = "tokio", not(unix)))]
+#[cfg(all(unix, feature = "tokio"))]
 use jobslot::AsyncAcquireClient;
 use jobslot::{Client, JobserverConfig};
 
@@ -88,7 +88,7 @@ async fn server_smoke() {
     assert!(!c.try_acquire_raw().unwrap());
     c.release_raw().unwrap();
 
-    #[cfg(any(feature = "tokio", not(unix)))]
+    #[cfg(all(unix, feature = "tokio"))]
     {
         let client = AsyncAcquireClient::new(c).unwrap();
         drop(client.acquire().await.unwrap());
@@ -107,7 +107,7 @@ async fn server_multiple() {
     let b = c.try_acquire().unwrap().unwrap();
     drop((a, b));
 
-    #[cfg(any(feature = "tokio", not(unix)))]
+    #[cfg(all(unix, feature = "tokio"))]
     {
         let client = AsyncAcquireClient::new(c).unwrap();
         let a = client.acquire().await.unwrap();
