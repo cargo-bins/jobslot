@@ -55,10 +55,14 @@ impl AsyncClient {
 
             let turn = self.turn.clone().lock_owned().await;
             // The previous thread may have taken the token.
-            if is_readable()? {
-                if let Some(acquired) = self.read_in_thread(turn).await? {
-                    return Ok(acquired);
-                }
+            if !is_readable()? {
+                continue;
+            }
+            match self.read_in_thread(turn).await {
+                // It would block, so wait again.
+                Ok(None) => continue,
+                Ok(Some(acquired)) => return Ok(acquired),
+                Err(err) => return Err(err),
             }
         }
     }
