@@ -97,10 +97,6 @@ impl Client {
         }
     }
 
-    pub fn can_try_acquire(&self) -> bool {
-        true
-    }
-
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         self.acquire_inner(0)
     }
