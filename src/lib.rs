@@ -75,8 +75,8 @@
 //!
 //! ## Features
 //!
-//!  - tokio: This would enable `AsyncAcquireClient` on unix (it isn't available
-//!    on Windows) and support of `tokio::process::Command`.
+//!  - tokio: This would enable `AsyncAcquireClient` on unix (it needs no
+//!    feature elsewhere) and support of `tokio::process::Command`.
 //!    You would be able to write:
 //!
 //!    ```
@@ -139,9 +139,9 @@ cfg_select! {
     }
 }
 
-#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
+#[cfg(any(feature = "tokio", not(unix)))]
 mod async_client;
-#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
+#[cfg(any(feature = "tokio", not(unix)))]
 pub use async_client::AsyncAcquireClient;
 
 /// Command that can be accepted by this crate.

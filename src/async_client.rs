@@ -8,7 +8,8 @@ use crate::{imp, Acquired, Client};
 /// and any number of `AsyncAcquireClient` can use the same jobserver.
 ///
 /// For a pipe that [`Client::try_acquire`] refuses, a thread takes each token
-/// once there is one, since that can block.
+/// once there is one, since that can block. On Windows, the system's thread
+/// pool waits for tokens.
 #[derive(Debug)]
 pub struct AsyncAcquireClient(imp::AsyncClient);
 

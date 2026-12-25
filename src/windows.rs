@@ -21,6 +21,9 @@ use windows_sys::Win32::{
 
 use crate::{create_with_random_name, Command};
 
+mod async_client;
+pub use async_client::AsyncClient;
+
 #[derive(Debug)]
 pub struct Client {
     sem: OwnedHandle,
