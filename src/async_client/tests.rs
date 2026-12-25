@@ -190,6 +190,24 @@ async fn unpolled_waiter_does_not_block_others() {
     }
 }
 
+/// Else the thread pool would wait for a closed semaphore.
+#[cfg(windows)]
+#[tokio::test]
+async fn leaked_waiter_keeps_the_client() {
+    let client = Client::new(1).unwrap();
+    let _token = client.acquire().unwrap();
+    let async_client = async_client(&client);
+
+    let mut waiter = Box::pin(async_client.acquire());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    std::mem::forget(waiter);
+    drop(async_client);
+
+    // `client`, `_token` and the waiter
+    assert_eq!(Arc::strong_count(&client.0), 3);
+}
+
 /// Even if nobody releases a token anymore. The thread has a clone of the
 /// client.
 #[cfg(unix)]
