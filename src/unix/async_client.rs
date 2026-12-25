@@ -1,16 +1,11 @@
-use std::{
-    fs::File,
-    io::{self, Read},
-    sync::Arc,
-    thread,
-};
+use std::{fs::File, io, sync::Arc, thread};
 
 use tokio::{
     io::{unix::AsyncFd, Interest},
     sync::{oneshot, Mutex, OwnedMutexGuard},
 };
 
-use super::{poll_readable, read_token};
+use super::{cancellable_read::CancellableRead, poll_readable};
 use crate::{Acquired, Client};
 
 #[derive(Debug)]
@@ -71,8 +66,12 @@ impl AsyncClient {
     /// another one, so a thread has to do it.
     ///
     /// Returns `None` if somebody else set `O_NONBLOCK` and the token is gone.
+    /// Dropping the future cancels the read.
     async fn read_in_thread(&self, turn: OwnedMutexGuard<()>) -> io::Result<Option<Acquired>> {
         let client = self.client.clone();
+        let read = Arc::new(CancellableRead::new(self.read.get_ref())?);
+        let _cancel_read = CancelOnDrop(read.clone());
+
         let (tx, rx) = oneshot::channel();
         thread::Builder::new()
             .name("jobslot-acquire".into())
@@ -80,7 +79,8 @@ impl AsyncClient {
                 let _turn = turn;
                 while !tx.is_closed() {
                     // From here on, dropping the token releases it.
-                    let result = read_token(|buf| (&client.0.read).read(buf))
+                    let result = read
+                        .acquire()
                         .map(|data| Some(Acquired::new(&client, data?)));
 
                     match result {
@@ -104,5 +104,56 @@ impl AsyncClient {
                 f()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
             })
             .await
+    }
+}
+
+struct CancelOnDrop(Arc<CancellableRead>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::imp;
+
+    /// As if another process took the token before the thread could
+    #[tokio::test]
+    async fn dropping_a_blocked_read() {
+        for fifo in [false, true] {
+            let client = imp::Client::new_shared(0, fifo).unwrap();
+            let can_cancel = CancellableRead::new(client.read_file())
+                .unwrap()
+                .can_cancel();
+            let async_client = AsyncClient::new(Client::new_inner(client)).unwrap();
+            let turn = || {
+                timeout(
+                    Duration::from_secs(10),
+                    async_client.turn.clone().lock_owned(),
+                )
+            };
+
+            let read = async_client.read_in_thread(turn().await.unwrap());
+            // This would hang if `drop` waited for the read.
+            timeout(Duration::from_millis(50), read).await.unwrap_err();
+
+            if can_cancel {
+                turn().await.expect("the read didn't end");
+            }
+
+            // The pipe still works, and the thread doesn't keep the token.
+            async_client.client.release_raw().unwrap();
+            let _token = timeout(Duration::from_secs(10), async_client.acquire())
+                .await
+                .expect("the token is lost")
+                .unwrap();
+        }
     }
 }
