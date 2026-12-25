@@ -635,9 +635,61 @@ impl std::os::unix::prelude::AsRawFd for Client {
     }
 }
 
+/// Calls `create` with random names until it gets one that isn't taken, but
+/// doesn't try for too long.
 #[cfg(any(unix, windows))]
-fn random_u128() -> io::Result<u128> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)?;
-    Ok(u128::from_ne_bytes(bytes))
+fn create_with_random_name<T>(
+    prefix: &str,
+    mut create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::fmt::Write;
+
+    // 32B for the max size of u128
+    let mut name = String::with_capacity(prefix.len() + 32);
+
+    for _ in 0..100 {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+
+        name.clear();
+        write!(name, "{prefix}{:x}", u128::from_ne_bytes(bytes)).unwrap();
+
+        match create(&name) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            res => return res,
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to find a unique name for the jobserver",
+    ))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_if_the_name_is_taken() {
+        let mut names = Vec::new();
+        let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
+
+        create_with_random_name("prefix_", |name| {
+            names.push(name.to_owned());
+            if names.len() < 3 {
+                Err(taken())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        assert!(names.iter().all(|name| name.starts_with("prefix_")));
+        names.dedup();
+        assert_eq!(names.len(), 3);
+
+        let err = create_with_random_name("", |_| Err::<(), _>(taken())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
 }

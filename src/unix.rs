@@ -10,7 +10,7 @@ use std::{
 
 use libc::c_int;
 
-use crate::{random_u128, Command};
+use crate::{create_with_random_name, Command};
 
 #[cfg(feature = "tokio")]
 mod async_client;
@@ -26,12 +26,15 @@ struct FifoPath {
 
 impl FifoPath {
     fn create() -> io::Result<Self> {
-        let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
-        let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
+        let dir = fifo_dir(env::temp_dir());
 
-        let c_path = CString::new(path.as_os_str().as_bytes())?;
-        cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
-        Ok(Self { path, owned: true })
+        create_with_random_name("__rust_jobslot_fifo_", |name| {
+            let path = dir.join(name).into_boxed_path();
+
+            let c_path = CString::new(path.as_os_str().as_bytes())?;
+            cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
+            Ok(Self { path, owned: true })
+        })
     }
 }
 
