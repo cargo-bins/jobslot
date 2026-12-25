@@ -174,6 +174,9 @@ pub struct AcquireFuture<'a> {
 }
 
 /// A wait of the thread pool, which takes at most one token.
+///
+/// If it is cancelled just when it took one, Windows still runs the callback.
+/// Wine 9 doesn't, so the token is lost there.
 #[derive(Debug)]
 struct Wait {
     pool_wait: PTP_WAIT,
@@ -290,43 +293,5 @@ fn create_semaphore(limit: i32, name: &CStr) -> io::Result<OwnedHandle> {
         // If the name is taken, it returns a handle to the existing object.
         Ok(sem) if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) => Ok(sem),
         _ => Err(err),
-    }
-}
-
-#[cfg(test)]
-mod tmp_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn release_then_cancel() {
-        let client = Client::new(1).unwrap();
-        let (mut got, mut not) = (0u64, 0u64);
-        for i in 0..400_000u64 {
-            let token = client.acquire().unwrap();
-            let wait = Wait::new(&client, Waker::noop().clone()).unwrap();
-            // Let the wait start or not
-            for _ in 0..(i % 7) * 100 {
-                std::hint::spin_loop();
-            }
-            client.release(Some(&token)).unwrap();
-            for _ in 0..(i % 11) * 30 {
-                std::hint::spin_loop();
-            }
-            if wait.cancel() {
-                got += 1;
-                client.release(None).unwrap();
-            } else {
-                not += 1;
-            }
-            let start = Instant::now();
-            while client.available().unwrap() != 1 {
-                assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "LOST at {i}, got {got}, not {not}"
-                );
-            }
-        }
-        eprintln!("RESULT got {got}, not {not}, none lost");
     }
 }
