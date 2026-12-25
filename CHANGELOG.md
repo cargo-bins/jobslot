@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/cargo-bins/jobslot/compare/v0.3.0...v0.4.0) - 2026-12-25
+
+### Added
+
+- end a blocked read on macOS and the BSDs when its future is dropped ([#114](https://github.com/cargo-bins/jobslot/pull/114))
+- `AsyncAcquireClient` on Windows ([#113](https://github.com/cargo-bins/jobslot/pull/113))
+- [**breaking**] always use a fifo on unix, and let any number of tasks wait for tokens ([#110](https://github.com/cargo-bins/jobslot/pull/110))
+
+### Other
+
+- use one macOS runner instead of eight ([#111](https://github.com/cargo-bins/jobslot/pull/111))
+
 ## [0.3.0](https://github.com/cargo-bins/jobslot/compare/v0.2.26...v0.3.0) - 2026-12-19
 
 ### Added
