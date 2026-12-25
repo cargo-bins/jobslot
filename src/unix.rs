@@ -21,8 +21,9 @@ enum ChildFds {
     /// The numbers of the fds this process inherited. They are open across
     /// exec, so children inherit them too.
     Inherited { read: RawFd, write: RawFd },
-    /// Ours, which are close-on-exec.
-    Fifo { read: File, write: File },
+    /// Fds this client opened, which are close-on-exec. The write end is
+    /// `Client::write`.
+    Fifo { read: File },
 }
 
 #[derive(Debug)]
@@ -55,8 +56,8 @@ impl Drop for Fifo {
 pub struct Client {
     read: File,
     write: File,
-    /// Whether `read` and `write` have `O_NONBLOCK`. That is so unless other
-    /// processes use the same open file descriptions: it would break make < 4.4.
+    /// Whether `read` has `O_NONBLOCK`. That is so unless other processes use
+    /// the same open file description: it would break make < 4.4.
     nonblocking: bool,
     child_fds: ChildFds,
     /// `None` if children can't use its path.
@@ -84,12 +85,17 @@ impl Client {
         // wrong!
         const BUFFER: [u8; 128] = [b'|'; 128];
 
-        let client = Self::open_fifo(Fifo::create()?)?;
+        let fifo = Fifo::create()?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo.path)?;
 
         let mut left = limit;
         while left > 0 {
             let n = left.min(BUFFER.len());
-            (&client.write).write_all(&BUFFER[..n]).map_err(|err| {
+            file.write_all(&BUFFER[..n]).map_err(|err| {
                 if err.kind() == io::ErrorKind::WouldBlock {
                     io::Error::new(
                         err.kind(),
@@ -102,7 +108,8 @@ impl Client {
             left -= n;
         }
 
-        Ok(client)
+        // `file` keeps the tokens in the fifo until this has opened it.
+        Self::open_fifo(fifo)
     }
 
     #[cfg(all(test, feature = "tokio"))]
@@ -124,15 +131,15 @@ impl Client {
     }
 
     fn open_fifo(fifo: Fifo) -> io::Result<Self> {
-        let (read, write) = open_nonblocking(&fifo.path, &fifo.path)?;
+        // With `O_NONBLOCK` this doesn't wait for somebody to open the other end.
+        let read = open_nonblocking(&fifo.path)?;
 
         Ok(Self {
             read,
-            write,
+            write: OpenOptions::new().write(true).open(&fifo.path)?,
             nonblocking: true,
             child_fds: ChildFds::Fifo {
                 read: File::open(&fifo.path)?,
-                write: OpenOptions::new().write(true).open(&fifo.path)?,
             },
             fifo: Some(fifo),
         })
@@ -202,13 +209,12 @@ impl Client {
         //
         // I tested this on macOS 14 and Linux 6.5.13
         let private = if cfg!(any(target_os = "linux", target_os = "android")) {
-            let path = |file: &File| PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()));
-            open_nonblocking(&path(&read), &path(&write)).ok()
+            open_nonblocking(format!("/dev/fd/{}", read.as_raw_fd()).as_ref()).ok()
         } else {
             None
         };
         let nonblocking = private.is_some();
-        let (read, write) = private.unwrap_or((read, write));
+        let read = private.unwrap_or(read);
 
         Some(Self {
             read,
@@ -310,7 +316,7 @@ impl Client {
         }
 
         let (read, write, ours) = match &self.child_fds {
-            ChildFds::Fifo { read, write } => (read.as_raw_fd(), write.as_raw_fd(), true),
+            ChildFds::Fifo { read } => (read.as_raw_fd(), self.write.as_raw_fd(), true),
             ChildFds::Inherited { read, write } => (*read, *write, false),
         };
 
@@ -383,18 +389,11 @@ fn fifo_dir(dir: PathBuf) -> PathBuf {
     }
 }
 
-fn open_nonblocking(read: &Path, write: &Path) -> io::Result<(File, File)> {
-    let flags = libc::O_NONBLOCK;
-    Ok((
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(flags)
-            .open(read)?,
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(flags)
-            .open(write)?,
-    ))
+fn open_nonblocking(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
 }
 
 // start of syscalls
@@ -482,10 +481,10 @@ mod tests {
         assert!(inherited.can_try_acquire());
 
         let created = Client::new(1).unwrap();
-        let ChildFds::Fifo { read, .. } = &created.child_fds else {
+        let ChildFds::Fifo { read } = &created.child_fds else {
             panic!("{:?}", created);
         };
         assert!(is_nonblocking(&created.read) && created.can_try_acquire());
-        assert!(!is_nonblocking(read));
+        assert!(!is_nonblocking(read) && !is_nonblocking(&created.write));
     }
 }

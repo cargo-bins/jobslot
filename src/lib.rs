@@ -583,8 +583,8 @@ impl Client {
     /// # Errors
     ///
     /// It returns [`IntoTryAcquireClientError::IncompatibleWithOlderMake`] for
-    /// an anonymous pipe from another process, except on Linux, where this
-    /// crate can open it again to get file descriptors of its own.
+    /// an anonymous pipe from another process, unless this crate can open it
+    /// again to get file descriptors of its own, which usually works on Linux.
     pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
         if self.0.can_try_acquire() {
             Ok(TryAcquireClient(self))
