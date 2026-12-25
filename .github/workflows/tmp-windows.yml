@@ -1,0 +1,26 @@
+name: tmp-windows
+on:
+  push:
+    branches: [claude/tmp-windows-threadpool-test]
+permissions: {}
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-latest, windows-11-arm]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain add stable --no-self-update && rustup default stable
+      - run: cargo test --all-features --lib --no-run
+      - run: |
+          for i in $(seq 40); do
+            cargo test -q --all-features --lib -- async_client || { echo "FAILED in round $i"; exit 1; }
+          done
