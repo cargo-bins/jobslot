@@ -506,6 +506,17 @@ mod tests {
         assert!(is_nonblocking(created.non_blocking_read.as_ref().unwrap()));
     }
 
+    /// `extpread` works for a pipe and a fifo.
+    #[cfg(all(target_os = "dragonfly", feature = "tokio"))]
+    #[test]
+    fn try_acquire_from_shared_fds() {
+        for fifo in [false, true] {
+            let client = Client::new_shared(1, fifo).unwrap();
+            assert!(client.try_acquire().unwrap().is_some());
+            assert!(client.try_acquire().unwrap().is_none());
+        }
+    }
+
     #[test]
     fn only_a_fifo_is_a_fifo() {
         let fifo = FifoPath::create().unwrap();

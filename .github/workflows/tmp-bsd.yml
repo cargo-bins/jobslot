@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [freebsd, netbsd, openbsd, dragonfly]
+        os: [dragonfly]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,3 +43,14 @@ jobs:
       - if: matrix.os == 'dragonfly'
         uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1
         with: { copyback: false, run: sh tmp-run.sh }
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sw_vers; uname -a
+      - run: rustup toolchain add stable --no-self-update && rustup default stable
+      - run: cargo test --all-features
+      - run: for i in $(seq 40); do cargo test -q --all-features --lib || exit 1; done; echo RESULT ok
