@@ -98,7 +98,7 @@ async fn server_smoke() {
 
     #[cfg(any(feature = "tokio", not(unix)))]
     {
-        let client = AsyncAcquireClient::new(client).unwrap();
+        let client = AsyncAcquireClient::new(client.clone()).unwrap();
         drop(client.acquire().await.unwrap());
         drop(client.acquire_owned().await.unwrap());
     }
@@ -118,7 +118,7 @@ async fn server_multiple() {
 
     #[cfg(any(feature = "tokio", not(unix)))]
     {
-        let client = AsyncAcquireClient::new(client).unwrap();
+        let client = AsyncAcquireClient::new(client.clone()).unwrap();
         let a = client.acquire().await.unwrap();
         let b = client.acquire().await.unwrap();
         drop((a, b))

@@ -8,6 +8,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
+#[cfg(feature = "tokio")]
+use std::os::unix::net::UnixStream;
+
 use libc::c_int;
 
 use crate::{random_u128, Command};
@@ -21,7 +24,8 @@ enum Passing {
         read: RawFd,
         write: RawFd,
     },
-    /// The pipe this client created, whose fds are close-on-exec.
+    /// The pipe or unlinked fifo this client created, whose fds are
+    /// close-on-exec.
     Pipe {
         read: OwnedFd,
         write: OwnedFd,
@@ -34,6 +38,17 @@ struct Fifo {
     path: Box<Path>,
     /// Whether this client created the fifo, so it has to remove it.
     owned: bool,
+}
+
+impl Fifo {
+    fn create() -> io::Result<Self> {
+        let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
+        let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
+
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
+        Ok(Self { path, owned: true })
+    }
 }
 
 impl Drop for Fifo {
@@ -69,28 +84,44 @@ pub struct Acquired {
 }
 
 impl Client {
+    /// Children get fds of the same pipe. If possible, `O_NONBLOCK` on `read`
+    /// doesn't reach them.
     pub fn new(limit: usize) -> io::Result<Self> {
-        // Both ends are close-on-exec.
-        let (read, write) = io::pipe()?;
-        let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));
+        Self::new_reopened_pipe(limit)
+            .or_else(|_| Self::new_unlinked_fifo(limit))
+            .or_else(|_| Self::new_shared_pipe(limit))
+    }
 
-        // Children get `read` and `write`, so that `O_NONBLOCK` on the
-        // reopened fds doesn't reach them.
-        let (files, shares_flags) = match reopen(read.as_fd(), write.as_fd()) {
-            Some(files) => (files, false),
-            None => ((read.try_clone()?.into(), write.try_clone()?.into()), true),
+    fn new_reopened_pipe(limit: usize) -> io::Result<Self> {
+        let (read, write) = pipe()?;
+        let files = reopen(read.as_fd(), write.as_fd())?;
+        Self::with_limit(limit, files, Passing::Pipe { read, write }, false)
+    }
+
+    /// Unlike a pipe, a fifo can be opened twice on every unix.
+    fn new_unlinked_fifo(limit: usize) -> io::Result<Self> {
+        let fifo = Fifo::create()?;
+
+        // Opening only one end would block without this.
+        let write = open_file_rw(&fifo.path)?;
+        let files = (write.try_clone()?, write);
+
+        let (read, write) = open_both_ends(&fifo.path, &fifo.path)?;
+        let passing = Passing::Pipe {
+            read: read.into(),
+            write: write.into(),
         };
+        Self::with_limit(limit, files, passing, false)
+    }
 
-        Self::with_limit(limit, files, Passing::Pipe { read, write }, shares_flags)
+    pub fn new_shared_pipe(limit: usize) -> io::Result<Self> {
+        let (read, write) = pipe()?;
+        let files = (read.try_clone()?.into(), write.try_clone()?.into());
+        Self::with_limit(limit, files, Passing::Pipe { read, write }, true)
     }
 
     pub fn new_fifo(limit: usize) -> io::Result<Self> {
-        let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
-        let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
-
-        let c_path = CString::new(path.as_os_str().as_bytes())?;
-        cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
-        let fifo = Fifo { path, owned: true };
+        let fifo = Fifo::create()?;
 
         let write = open_file_rw(&fifo.path)?;
         let read = write.try_clone()?;
@@ -206,8 +237,8 @@ impl Client {
         }
 
         let ((read, write), shares_flags) = match reopen(read.as_fd(), write.as_fd()) {
-            Some(files) => (files, false),
-            None => ((read, write), true),
+            Ok(files) => (files, false),
+            Err(_) => ((read, write), true),
         };
 
         Some(Self {
@@ -245,6 +276,23 @@ impl Client {
 
                 Err(e) => break Err(e),
             }
+        }
+    }
+
+    /// Returns `None` if `recheck` was signaled or another process took the
+    /// token first.
+    ///
+    /// Without `O_NONBLOCK`, it blocks until the next token in the latter case.
+    #[cfg(feature = "tokio")]
+    pub fn acquire_or_recheck(&self, recheck: &Recheck) -> io::Result<Option<Acquired>> {
+        let mut fds = [poll_readable(&recheck.wait), poll_readable(&self.read)];
+        poll(&mut fds)?;
+
+        if fds[0].revents != 0 {
+            recheck.clear();
+            Ok(None)
+        } else {
+            self.acquire_allow_interrupts()
         }
     }
 
@@ -361,6 +409,39 @@ impl Client {
     }
 }
 
+/// Makes [`Client::acquire_or_recheck`] return.
+#[cfg(feature = "tokio")]
+#[derive(Debug)]
+pub struct Recheck {
+    signal: UnixStream,
+    wait: UnixStream,
+}
+
+#[cfg(feature = "tokio")]
+impl Recheck {
+    pub fn new() -> io::Result<Self> {
+        let (signal, wait) = UnixStream::pair()?;
+        signal.set_nonblocking(true)?;
+        wait.set_nonblocking(true)?;
+        Ok(Self { signal, wait })
+    }
+
+    pub fn signal(&self) {
+        // If the buffer is full, it is signaled already.
+        let _ = (&self.signal).write(&[0]);
+    }
+
+    fn clear(&self) {
+        let _ = (&self.wait).read(&mut [0; 64]);
+    }
+}
+
+/// Both ends are close-on-exec.
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (read, write) = io::pipe()?;
+    Ok((read.into(), write.into()))
+}
+
 /// Where to create a fifo: `dir`, unless its path can't be passed in
 /// `MAKEFLAGS` or means something else to a child in another directory.
 fn fifo_dir(dir: PathBuf) -> PathBuf {
@@ -382,18 +463,21 @@ fn fifo_dir(dir: PathBuf) -> PathBuf {
 ///
 /// I tested this on macOS 14 and Linux 6.5.13
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn reopen(read: BorrowedFd<'_>, write: BorrowedFd<'_>) -> Option<(File, File)> {
+fn reopen(read: BorrowedFd<'_>, write: BorrowedFd<'_>) -> io::Result<(File, File)> {
     let path = |fd: BorrowedFd<'_>| format!("/dev/fd/{}", fd.as_raw_fd());
-
-    Some((
-        File::open(path(read)).ok()?,
-        fs::OpenOptions::new().write(true).open(path(write)).ok()?,
-    ))
+    open_both_ends(path(read).as_ref(), path(write).as_ref())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn reopen(_read: BorrowedFd<'_>, _write: BorrowedFd<'_>) -> Option<(File, File)> {
-    None
+fn reopen(_read: BorrowedFd<'_>, _write: BorrowedFd<'_>) -> io::Result<(File, File)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn open_both_ends(read: &Path, write: &Path) -> io::Result<(File, File)> {
+    Ok((
+        File::open(read)?,
+        fs::OpenOptions::new().write(true).open(write)?,
+    ))
 }
 
 // start of syscalls
@@ -429,14 +513,21 @@ fn is_pipe(file: &File) -> Option<bool> {
 /// Blocks until reading from `file` returns something, which may also be an
 /// error.
 fn wait_until_readable(file: &File) -> io::Result<()> {
-    let mut fd = libc::pollfd {
+    poll(&mut [poll_readable(file)])
+}
+
+fn poll_readable(file: &impl AsRawFd) -> libc::pollfd {
+    libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    };
+    }
+}
 
+/// Blocks until any of `fds` is ready.
+fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
     loop {
-        match cvt(unsafe { libc::poll(&raw mut fd, 1, -1) }) {
+        match cvt(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) }) {
             Ok(_) => break Ok(()),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => break Err(err),
@@ -486,17 +577,24 @@ mod tests {
         assert!(is_nonblocking(&inherited.read));
         assert_eq!(is_nonblocking(&read), inherited.shares_flags());
 
-        let created = Client::new(1).unwrap();
-        let Passing::Pipe { read, .. } = &created.passing else {
-            panic!("{:?}", created);
-        };
-        let read = File::from(read.try_clone().unwrap());
-        created.start_try_acquire().unwrap();
-        assert!(is_nonblocking(&created.read));
-        assert_eq!(is_nonblocking(&read), created.shares_flags());
+        for new in [
+            Client::new,
+            Client::new_unlinked_fifo,
+            Client::new_shared_pipe,
+        ] {
+            let created = new(1).unwrap();
+            let Passing::Pipe { read, .. } = &created.passing else {
+                panic!("{:?}", created);
+            };
+            let read = File::from(read.try_clone().unwrap());
+            created.start_try_acquire().unwrap();
+            assert!(is_nonblocking(&created.read));
+            assert_eq!(is_nonblocking(&read), created.shares_flags());
+        }
 
+        assert!(!Client::new(1).unwrap().shares_flags());
         #[cfg(target_os = "linux")]
-        assert!(!inherited.shares_flags() && !created.shares_flags());
+        assert!(!inherited.shares_flags());
     }
 
     /// Several clients of a pipe that can't be opened again

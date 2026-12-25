@@ -18,6 +18,9 @@
 //!
 //! However, [`Client::new`] still creates an anonymous pipe passed by fds to
 //! keep backwards compatibility with existing programs, e.g. make < 4.4.
+//! On unixes other than Linux it is a fifo in [`env::temp_dir`] that is removed
+//! as soon as it is open, since a pipe can't be opened again there to get file
+//! descriptors that don't share `O_NONBLOCK` with children.
 //!
 //! To create a new fifo on unix, use [`Client::new_with_fifo`].
 //! [`Client::configure`] passes a fifo by its path, unless
@@ -145,6 +148,8 @@ cfg_select! {
 mod async_client;
 #[cfg(any(feature = "tokio", not(unix)))]
 pub use async_client::AsyncAcquireClient;
+#[cfg(any(all(unix, feature = "tokio"), windows))]
+mod waiters;
 
 /// Command that can be accepted by this crate.
 pub trait Command {
@@ -302,8 +307,9 @@ impl JobserverConfig {
     ///
     /// The child then shares the open fifo with this process, including
     /// `O_NONBLOCK`. [`Client::into_try_acquire_client`] doesn't refuse a
-    /// fifo client, so don't hold a [`TryAcquireClient`] while children that
-    /// may run make < 4.4 are running: it breaks if it gets nonblocking fds.
+    /// fifo client, so don't hold a [`TryAcquireClient`] or an
+    /// `AsyncAcquireClient` while children that may run make < 4.4 are running:
+    /// it breaks if it gets nonblocking fds.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -589,25 +595,29 @@ impl Client {
     ///
     /// It returns [`IntoTryAcquireClientError::IncompatibleWithOlderMake`] on
     /// unix, if other processes that use the jobserver would see `O_NONBLOCK`,
-    /// too. That is the case for an anonymous pipe, except on Linux, where this
-    /// crate can open it again to get file descriptors of its own.
+    /// too. That is the case for an anonymous pipe from another process, except
+    /// on Linux, where this crate can open it again to get file descriptors of
+    /// its own.
     ///
     /// A fifo client isn't refused, but a fifo passed to children as fds
     /// ([`JobserverConfig::fifo_as_fds`]) shares `O_NONBLOCK` with them, which
     /// breaks make < 4.4.
     pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
-        self.0.start_try_acquire()?;
-
         let shares_flags = self.0.shares_flags();
-        let client = TryAcquireClient(DropGuard::new(self, |client| {
-            let _ = client.0.stop_try_acquire();
-        }));
+        let client = self.set_nonblocking()?;
 
         if shares_flags {
             Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client))
         } else {
             Ok(client)
         }
+    }
+
+    fn set_nonblocking(self) -> io::Result<TryAcquireClient> {
+        self.0.start_try_acquire()?;
+        Ok(TryAcquireClient(DropGuard::new(self, |client| {
+            let _ = client.0.stop_try_acquire();
+        })))
     }
 }
 

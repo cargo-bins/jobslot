@@ -1,19 +1,24 @@
-#![cfg(any(feature = "tokio", not(unix)))]
-
 use std::future::Future;
 use std::sync::{mpsc, Arc};
 use std::task::{Context, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jobslot::{Acquired, AsyncAcquireClient, Client, IntoTryAcquireClientError};
+use super::AsyncAcquireClient;
+use crate::{Acquired, Client};
+
+/// A jobserver of every kind that waits differently
+fn clients(limit: usize) -> Vec<Client> {
+    vec![
+        Client::new(limit).unwrap(),
+        Client::new_with_fifo(limit).unwrap(),
+        #[cfg(unix)]
+        Client::new_inner(crate::imp::Client::new_shared_pipe(limit).unwrap()),
+    ]
+}
 
 fn async_client(client: &Client) -> AsyncAcquireClient {
-    let client = match client.clone().into_try_acquire_client() {
-        Ok(client) | Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
-        Err(err) => panic!("{}", err),
-    };
-    AsyncAcquireClient::new(client).unwrap()
+    AsyncAcquireClient::new(client.clone()).unwrap()
 }
 
 /// `n` tasks wait for `n` tokens that are released later, and hold them until
@@ -47,8 +52,7 @@ async fn every_waiter_gets_a_token(client: Client, async_clients: Vec<Arc<AsyncA
 
 #[tokio::test]
 async fn many_waiters_on_one_async_client() {
-    for client in [Client::new(8), Client::new_with_fifo(8)] {
-        let client = client.unwrap();
+    for client in clients(8) {
         let async_client = Arc::new(async_client(&client));
         every_waiter_gets_a_token(client, vec![async_client; 8]).await;
     }
@@ -56,16 +60,18 @@ async fn many_waiters_on_one_async_client() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn many_waiters_multi_thread() {
-    let client = Client::new(8).unwrap();
-    let async_client = Arc::new(async_client(&client));
-    every_waiter_gets_a_token(client, vec![async_client; 8]).await;
+    for client in clients(8) {
+        let async_client = Arc::new(async_client(&client));
+        every_waiter_gets_a_token(client, vec![async_client; 8]).await;
+    }
 }
 
 #[tokio::test]
 async fn many_async_clients_for_one_jobserver() {
-    let client = Client::new(8).unwrap();
-    let async_clients = (0..8).map(|_| Arc::new(async_client(&client))).collect();
-    every_waiter_gets_a_token(client, async_clients).await;
+    for client in clients(8) {
+        let async_clients = (0..8).map(|_| Arc::new(async_client(&client))).collect();
+        every_waiter_gets_a_token(client, async_clients).await;
+    }
 }
 
 #[tokio::test]
@@ -80,7 +86,12 @@ async fn first_poll_takes_a_token_if_there_is_one() {
 
 #[tokio::test]
 async fn dropping_a_waiter_loses_no_token() {
-    let client = Client::new(1).unwrap();
+    for client in clients(1) {
+        check_dropping_a_waiter(client);
+    }
+}
+
+fn check_dropping_a_waiter(client: Client) {
     let async_client = async_client(&client);
 
     // Releases tokens on another thread, so that it races with the drop.
@@ -108,7 +119,7 @@ async fn dropping_a_waiter_loses_no_token() {
         drop(waiter);
 
         released_rx.recv().unwrap();
-        // On Windows, a thread may have taken the token for the waiter, and it
+        // A thread may have taken the token for the waiter, and it
         // releases it soon after.
         let start = Instant::now();
         while client.available().unwrap() != 1 {
@@ -119,6 +130,52 @@ async fn dropping_a_waiter_loses_no_token() {
 
     drop(token_tx);
     releaser.join().unwrap();
+}
+
+/// Even if nobody releases a token anymore. The thread has a clone of the
+/// client.
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn thread_ends_without_waiters() {
+    for client in clients(0) {
+        let async_client = async_client(&client);
+        for _ in 0..100 {
+            let waiter = async_client.acquire();
+            tokio::time::timeout(Duration::from_millis(1), waiter)
+                .await
+                .unwrap_err();
+        }
+        drop(async_client);
+
+        let start = Instant::now();
+        while Arc::strong_count(&client.0) != 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", client);
+            thread::yield_now();
+        }
+    }
+}
+
+/// `O_NONBLOCK` would break make < 4.4 if it uses the same pipe.
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_pipe_stays_blocking() {
+    use std::os::unix::io::AsRawFd;
+
+    let client = Client::new_inner(crate::imp::Client::new_shared_pipe(1).unwrap());
+    let async_client = async_client(&client);
+    let is_nonblocking = || {
+        let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
+        flags & libc::O_NONBLOCK != 0
+    };
+
+    let _token = async_client.acquire().await.unwrap();
+    assert!(!is_nonblocking());
+
+    let waiter = async_client.acquire();
+    tokio::time::timeout(Duration::from_millis(10), waiter)
+        .await
+        .unwrap_err();
+    assert!(!is_nonblocking());
 }
 
 #[tokio::test]
