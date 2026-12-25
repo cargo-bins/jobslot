@@ -210,26 +210,19 @@ async fn leaked_waiter_keeps_the_client() {
     assert_eq!(Arc::strong_count(&client.0), 3);
 }
 
-/// Even if nobody releases a token anymore. The thread has a clone of the
-/// client.
+/// So dropping a future is enough to cancel it.
 #[cfg(unix)]
 #[tokio::test]
-async fn thread_ends_without_waiters() {
+async fn waiting_starts_no_thread() {
     for client in clients(0) {
         let async_client = async_client(&client);
-        for _ in 0..100 {
-            let waiter = async_client.acquire();
-            tokio::time::timeout(Duration::from_millis(1), waiter)
-                .await
-                .unwrap_err();
-        }
-        drop(async_client);
+        let mut waiter = std::pin::pin!(async_client.acquire());
+        tokio::time::timeout(Duration::from_millis(10), waiter.as_mut())
+            .await
+            .unwrap_err();
 
-        let start = Instant::now();
-        while Arc::strong_count(&client.0) != 1 {
-            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", client);
-            thread::yield_now();
-        }
+        // `client` and `async_client`, a thread would have a clone, too
+        assert_eq!(Arc::strong_count(&client.0), 2);
     }
 }
 

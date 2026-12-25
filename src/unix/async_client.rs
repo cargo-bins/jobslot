@@ -33,16 +33,13 @@ impl AsyncClient {
     }
 
     pub async fn acquire(&self) -> io::Result<Acquired> {
-        match self.client.try_acquire() {
-            Ok(Some(acquired)) => return Ok(acquired),
-            Ok(None) => (),
-            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                return self.acquire_in_thread().await
+        match self.client.try_acquire().transpose() {
+            None => self.wait_until_ready(|| self.client.try_acquire()).await,
+            Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
+                self.acquire_in_thread().await
             }
-            Err(err) => return Err(err),
+            Some(result) => result,
         }
-
-        self.wait_until_ready(|| self.client.try_acquire()).await
     }
 
     /// If another process takes the token first, reading blocks until there is
