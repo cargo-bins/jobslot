@@ -108,8 +108,8 @@ impl AsyncClient {
 /// uses.
 ///
 /// Replacing the fd of an anonymous pipe ends reads of it on macOS >= 10.15:
-/// they return 0, or a token if they got one. A read that starts later gets EOF
-/// from `/dev/null`.
+/// they return 0, or a token if they got one. A read that starts later fails or
+/// gets EOF from `/dev/null`.
 ///
 /// For a fifo, and for a pipe on older versions, `dup2` would wait for the read
 /// instead. aarch64 has no older versions. Elsewhere, the read ends once there
@@ -125,7 +125,8 @@ impl Drop for EndReadOnDrop {
             return;
         }
         if let Ok(null) = File::open("/dev/null") {
-            // SAFETY: `self.0` keeps the fd open, and it stays a valid file.
+            // SAFETY: `self.0` keeps the fd open, and it stays a valid file. It
+            // loses `FD_CLOEXEC`, but a child can have `/dev/null`.
             unsafe { libc::dup2(null.as_raw_fd(), self.0.as_raw_fd()) };
         }
     }

@@ -296,7 +296,8 @@ impl JobserverConfig {
     /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. On by default.
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
-    /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
+    /// `posix_spawn`, and [`Client::try_acquire`] may be unsupported in the
+    /// child. This does nothing for a jobserver that isn't a fifo.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -383,7 +384,8 @@ impl Client {
     /// Returns an error if any I/O error happens when attempting to create the
     /// jobserver client. On unix it creates a fifo in [`env::temp_dir`], or in
     /// `/tmp` if that path is relative or has characters that are special in
-    /// `MAKEFLAGS`.
+    /// `MAKEFLAGS`. The last `Client` removes it when it is dropped, so it
+    /// stays there if the process exits before that.
     pub fn new(limit: usize) -> io::Result<Self> {
         imp::Client::new(limit).map(Self::new_inner)
     }
