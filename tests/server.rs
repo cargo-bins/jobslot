@@ -7,16 +7,14 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-#[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+#[cfg(any(feature = "tokio", not(unix)))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, JobserverConfig, TryAcquireClient};
+use jobslot::{Client, IntoTryAcquireClientError, JobserverConfig, TryAcquireClient};
 
 fn get_try_acquire_client(client: Client) -> TryAcquireClient {
     match client.into_try_acquire_client() {
-        Ok(client) => client,
-        #[cfg(unix)]
-        Err(jobslot::IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
-        res => res.unwrap(),
+        Ok(client) | Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
+        Err(err) => panic!("{}", err),
     }
 }
 
@@ -57,7 +55,10 @@ fn config_picks_the_env_vars() {
         .extra_env("MY_FLAGS");
     c.configure(&mut cmd, &config);
 
-    assert!(env_of(&cmd, "CARGO_MAKEFLAGS").is_none());
+    // An inherited one would name another jobserver
+    assert!(cmd
+        .get_envs()
+        .any(|(key, val)| key == "CARGO_MAKEFLAGS" && val.is_none()));
     let value = env_of(&cmd, "MAKEFLAGS").unwrap();
     assert_eq!(env_of(&cmd, "MFLAGS"), Some(value));
     assert_eq!(env_of(&cmd, "MY_FLAGS"), Some(value));
@@ -88,14 +89,18 @@ async fn server_smoke() {
     drop(c.acquire().unwrap());
 
     let client = get_try_acquire_client(c);
-    client.try_acquire().unwrap().unwrap();
-    client.try_acquire().unwrap().unwrap();
+    drop(client.try_acquire().unwrap().unwrap());
+    drop(client.try_acquire().unwrap().unwrap());
 
-    #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+    assert!(client.try_acquire_raw().unwrap());
+    assert!(!client.try_acquire_raw().unwrap());
+    client.release_raw().unwrap();
+
+    #[cfg(any(feature = "tokio", not(unix)))]
     {
         let client = AsyncAcquireClient::new(client).unwrap();
-        client.acquire().await.unwrap();
-        client.acquire_owned().await.unwrap();
+        drop(client.acquire().await.unwrap());
+        drop(client.acquire_owned().await.unwrap());
     }
 }
 
@@ -111,7 +116,7 @@ async fn server_multiple() {
     let b = client.try_acquire().unwrap().unwrap();
     drop((a, b));
 
-    #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+    #[cfg(any(feature = "tokio", not(unix)))]
     {
         let client = AsyncAcquireClient::new(client).unwrap();
         let a = client.acquire().await.unwrap();

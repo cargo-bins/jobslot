@@ -44,7 +44,7 @@ fn server() {
     t.join().unwrap();
     assert!(rx.recv().is_err());
     assert!(child.wait().unwrap().success());
-    client.acquire().unwrap();
+    drop(client.acquire().unwrap());
 }
 
 fn client() {

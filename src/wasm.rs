@@ -1,15 +1,23 @@
 use std::{
     ffi::OsString,
-    io,
+    future::{poll_fn, Future},
+    io, mem,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     task::{Context, Poll, Waker},
 };
 
+use crate::Command;
+
 #[derive(Debug)]
 pub struct Client {
-    count: Mutex<usize>,
+    state: Mutex<State>,
     cvar: Condvar,
-    wakers: Mutex<Vec<Waker>>,
+}
+
+#[derive(Debug)]
+struct State {
+    count: usize,
+    wakers: Vec<Waker>,
 }
 
 #[derive(Debug)]
@@ -18,9 +26,11 @@ pub struct Acquired(());
 impl Client {
     pub fn new(limit: usize) -> io::Result<Client> {
         Ok(Client {
-            count: Mutex::new(limit),
+            state: Mutex::new(State {
+                count: limit,
+                wakers: Vec::new(),
+            }),
             cvar: Condvar::new(),
-            wakers: Mutex::default(),
         })
     }
 
@@ -28,82 +38,88 @@ impl Client {
         None
     }
 
-    fn count(&self) -> MutexGuard<'_, usize> {
-        self.count.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn acquire(&self) -> io::Result<Acquired> {
-        let mut lock = self.count();
-        while *lock == 0 {
-            lock = self.cvar.wait(lock).unwrap_or_else(PoisonError::into_inner);
-        }
-        *lock -= 1;
+        let mut state = self
+            .cvar
+            .wait_while(self.state(), |state| state.count == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.count -= 1;
         Ok(Acquired(()))
     }
 
+    /// Only pipes have flags to change.
+    pub fn start_try_acquire(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn stop_try_acquire(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn shares_flags(&self) -> bool {
+        false
+    }
+
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        let mut lock = self.count();
-        if *lock == 0 {
+        let mut state = self.state();
+        if state.count == 0 {
             Ok(None)
         } else {
-            *lock -= 1;
+            state.count -= 1;
             Ok(Some(Acquired(())))
         }
     }
 
-    fn wakers(&self) -> MutexGuard<'_, Vec<Waker>> {
-        self.wakers.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn acquire_async(self: &Arc<Self>) -> impl Future<Output = io::Result<Acquired>> {
+        let client = self.clone();
+        poll_fn(move |cx| client.poll_acquire(cx))
     }
 
-    pub fn poll_acquire(&self, cx: &mut Context<'_>) -> Poll<io::Result<Acquired>> {
-        let mut lock = self.count();
+    fn poll_acquire(&self, cx: &mut Context<'_>) -> Poll<io::Result<Acquired>> {
+        let mut state = self.state();
 
-        if *lock == 0 {
-            // Obtain wakers within critical section of count,
-            // to make sure no one else can release any token
-            // until our waker is added, otherwise it is possible
-            // to release token without waking us up.
-            //
-            // Afterwards, anyone who release the token will
-            // wake us up.
-            self.wakers().push(cx.waker().clone());
+        if state.count == 0 {
+            // `release` wakes and removes all wakers.
+            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                state.wakers.push(cx.waker().clone());
+            }
             Poll::Pending
         } else {
-            *lock -= 1;
+            state.count -= 1;
             Poll::Ready(Ok(Acquired(())))
         }
     }
 
     pub fn release(&self, _data: Option<&Acquired>) -> io::Result<()> {
-        let mut lock = self.count();
-        *lock += 1;
-        drop(lock);
+        let wakers = {
+            let mut state = self.state();
+            state.count += 1;
+            mem::take(&mut state.wakers)
+        };
 
-        // Wake up, even if the lock might not be enough for everyone,
-        // it still has to wake up all async wakers to prevent any of
-        // them from beinmg asleep forever.
-        //
-        // It's ok to not hold the lock of count, the worst case scenario
-        // is they will add themselves back to the queue again.
         self.cvar.notify_one();
-        self.wakers().drain(..).for_each(Waker::wake);
+
+        // Wake up all async wakers, even if there might not be enough tokens
+        // for everyone, to prevent any of them from being asleep forever: a
+        // task might not want the token anymore. The others will add
+        // themselves back again.
+        wakers.into_iter().for_each(Waker::wake);
 
         Ok(())
     }
 
-    pub fn configure<Cmd, T>(
-        &self,
-        _cmd: &mut Cmd,
-        _owner: &Arc<T>,
-        _fifo_as_fds: bool,
-    ) -> OsString {
+    pub fn configure<Cmd: Command>(&self, _cmd: &mut Cmd, _fifo_as_fds: bool) -> OsString {
         panic!(
-            "On this platform there is no cross process jobserver support,
+            "On this platform there is no cross process jobserver support, \
              so Client::configure is not supported."
         );
     }
 
     pub fn available(&self) -> io::Result<usize> {
-        Ok(*self.count())
+        Ok(self.state().count)
     }
 }

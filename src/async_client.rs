@@ -1,131 +1,90 @@
-use std::{
-    fmt,
-    future::Future,
-    io, ops,
-    pin::Pin,
-    task::{Context, Poll},
-};
+#[cfg(unix)]
+use std::fs::File;
+use std::{io, ops};
 
 #[cfg(unix)]
 use tokio::io::{unix::AsyncFd, Interest};
 
 use crate::{Acquired, TryAcquireClient};
 
-#[cfg(unix)]
-type AsyncAcquireClientInner = AsyncFd<TryAcquireClient>;
-
-#[cfg(not(unix))]
-type AsyncAcquireClientInner = TryAcquireClient;
-
 /// Extension of [`TryAcquireClient`] that supports async acquire.
+///
+/// Any number of tasks can wait for a token on the same `AsyncAcquireClient`,
+/// and any number of `AsyncAcquireClient` can use the same jobserver.
 #[derive(Debug)]
-pub struct AsyncAcquireClient(AsyncAcquireClientInner);
+pub struct AsyncAcquireClient {
+    /// A duplicate of the client's read fd, since an fd can be registered only
+    /// once.
+    #[cfg(unix)]
+    read: AsyncFd<File>,
+    #[cfg(windows)]
+    waiters: std::sync::Arc<crate::imp::Waiters>,
+    client: TryAcquireClient,
+}
 
 impl ops::Deref for AsyncAcquireClient {
     type Target = TryAcquireClient;
 
     fn deref(&self) -> &Self::Target {
-        #[cfg(unix)]
-        return self.0.get_ref();
-
-        #[cfg(not(unix))]
-        return &self.0;
+        &self.client
     }
 }
 
 impl AsyncAcquireClient {
     /// Create async acquire client
-    pub fn new(try_acquire_client: TryAcquireClient) -> io::Result<Self> {
-        // SAFETY: the read fd is owned by the `Client` inside
-        // `try_acquire_client`, which `AsyncFd` keeps until it is dropped or
-        // `into_inner` is called, and `as_raw_fd` always returns that same fd.
-        #[cfg(unix)]
-        return unsafe { AsyncFd::register_with_interest(try_acquire_client, Interest::READABLE) }
-            .map(Self)
-            .map_err(io::Error::from);
-
-        #[cfg(not(unix))]
-        return Ok(Self(try_acquire_client));
+    ///
+    /// # Panics
+    ///
+    /// On unix, this panics if it isn't called in a tokio runtime that has io
+    /// enabled.
+    pub fn new(client: TryAcquireClient) -> io::Result<Self> {
+        Ok(Self {
+            // SAFETY: `AsyncFd` owns the `File`, and nothing replaces it.
+            #[cfg(unix)]
+            read: unsafe {
+                AsyncFd::register_with_interest(
+                    client.0 .0.read_file().try_clone()?,
+                    Interest::READABLE,
+                )
+            }?,
+            #[cfg(windows)]
+            waiters: crate::imp::Waiters::new(&client.0 .0)?,
+            client,
+        })
     }
 
     /// Deregisters and returns [`TryAcquireClient`]
     pub fn into_inner(self) -> TryAcquireClient {
-        #[cfg(unix)]
-        return self.0.into_inner();
-
-        #[cfg(not(unix))]
-        return self.0;
-    }
-
-    /// Async poll version of [`crate::Client::acquire`]
-    pub fn poll_acquire(&self, cx: &mut Context<'_>) -> Poll<io::Result<Acquired>> {
-        #[cfg(unix)]
-        return loop {
-            let mut ready_guard = match self.0.poll_read_ready(cx) {
-                Poll::Pending => break Poll::Pending,
-                Poll::Ready(res) => res?,
-            };
-
-            if let Some(acquired) = self.try_acquire()? {
-                break Poll::Ready(Ok(acquired));
-            } else {
-                ready_guard.clear_ready();
-            }
-        };
-
-        #[cfg(not(unix))]
-        return self
-            .0
-             .0
-             .0
-            .inner
-            .poll_acquire(cx)
-            .map_ok(|data| Acquired::new(&self.0, data));
+        self.client
     }
 
     /// Async version of [`crate::Client::acquire`]
-    pub fn acquire(&self) -> impl Future<Output = io::Result<Acquired>> + Send + Sync + Unpin + '_ {
-        poll_fn(move |cx| self.poll_acquire(cx))
+    ///
+    /// It is cancel safe: dropping the future doesn't lose a token.
+    pub async fn acquire(&self) -> io::Result<Acquired> {
+        #[cfg(unix)]
+        loop {
+            let mut ready_guard = self.read.readable().await?;
+
+            if let Some(acquired) = self.try_acquire()? {
+                break Ok(acquired);
+            }
+            ready_guard.clear_ready();
+        }
+
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            let data = self.waiters.acquire().await?;
+            #[cfg(not(windows))]
+            let data = self.client.0 .0.acquire_async().await?;
+
+            Ok(Acquired::new(&self.client, data))
+        }
     }
 
     /// Async owned version of [`crate::Client::acquire`]
-    pub fn acquire_owned(
-        self,
-    ) -> impl Future<Output = io::Result<Acquired>> + Send + Sync + Unpin + 'static {
-        poll_fn(move |cx| self.poll_acquire(cx))
-    }
-}
-
-// Code below is copied from https://doc.rust-lang.org/nightly/src/core/future/poll_fn.rs.html#143-153
-
-fn poll_fn<T, F>(f: F) -> PollFn<F>
-where
-    F: FnMut(&mut Context<'_>) -> Poll<T>,
-{
-    PollFn { f }
-}
-
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-struct PollFn<F> {
-    f: F,
-}
-
-impl<F: Unpin> Unpin for PollFn<F> {}
-
-impl<F> fmt::Debug for PollFn<F> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PollFn").finish()
-    }
-}
-
-impl<T, F> Future for PollFn<F>
-where
-    F: FnMut(&mut Context<'_>) -> Poll<T>,
-{
-    type Output = T;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        // SAFETY: We are not moving out of the pinned field.
-        (unsafe { &mut self.get_unchecked_mut().f })(cx)
+    pub async fn acquire_owned(self) -> io::Result<Acquired> {
+        self.acquire().await
     }
 }

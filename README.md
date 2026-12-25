@@ -9,30 +9,19 @@ An implementation of the GNU make jobserver for Rust
 
 [Documentation](https://docs.rs/jobslot)
 
-## Advantages over `jobserver`?
+## Differences from `jobserver`
 
- - `jobslot` contains bug fix for [Client::configure is unsafe]
- - `jobslot` removed use of signal handling in the helper thread on unix
- - `jobslot` uses `windows-sys` on windows instead of manually declaring bindings (some of the bindings seem to be wrong)
- - `jobslot` uses `getrandom` on windows instead of making homebrew one using raw windows api
- - `jobslot::Client::from_env` can be called any number of times on Windows and Unix.
-
-[Client::configure is unsafe]: https://github.com/alexcrichton/jobserver-rs/issues/25
+ - `Client::new_with_fifo` creates a named pipe, and `JobserverConfig` says which environment variables to set
+   and how to pass a named pipe
+ - Works with `tokio::process::Command` or any other type that implements `jobslot::Command`
+ - `AsyncAcquireClient` waits for a token without blocking the thread
+ - `TryAcquireClient` and `AsyncAcquireClient` replace the helper thread, which needs a signal handler on unix
 
 ## Usage
 
-First, add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-jobslot = "0.2"
+```sh
+cargo add jobslot
 ```
-
-## Use of this crate in rustc
-
-This crate uses `getrandom` v0.2.7 on windows.
-If you want to use this crate in rustc, make sure to bump `getrandom` to v0.2
-to avoid pulling in different major versions of the same crate.
 
 # License
 

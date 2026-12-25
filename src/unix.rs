@@ -1,32 +1,66 @@
 use std::{
-    convert::TryInto,
-    ffi::{OsStr, OsString},
-    fmt::Write as _,
+    env,
+    ffi::{CString, OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
-    mem::{ManuallyDrop, MaybeUninit},
     os::unix::{ffi::OsStrExt, prelude::*},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use libc::c_int;
 
-use crate::{Command, GenRandom};
+use crate::{random_u128, Command};
+
+/// How children get access to the jobserver.
+#[derive(Debug)]
+enum Passing {
+    /// The numbers of the fds this process inherited. They are open across
+    /// exec, so children inherit them too.
+    InheritedFds {
+        read: RawFd,
+        write: RawFd,
+    },
+    /// The pipe this client created, whose fds are close-on-exec.
+    Pipe {
+        read: OwnedFd,
+        write: OwnedFd,
+    },
+    Fifo(Fifo),
+}
 
 #[derive(Debug)]
-enum ClientCreationArg {
-    Fds { read: c_int, write: c_int },
-    Fifo(Box<Path>),
+struct Fifo {
+    path: Box<Path>,
+    /// Whether this client created the fifo, so it has to remove it.
+    owned: bool,
+}
+
+impl Drop for Fifo {
+    fn drop(&mut self) {
+        if self.owned {
+            fs::remove_file(&self.path).ok();
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Client {
     read: File,
     write: File,
-    creation_arg: ClientCreationArg,
-    /// If the Client owns the fifo, then we should remove it on drop.
-    owns: bool,
+    passing: Passing,
+    /// Whether other processes use the open file descriptions of `read` and
+    /// `write`, so they see the `O_NONBLOCK` that is set on them.
+    shares_flags: bool,
+    nonblocking: Mutex<Nonblocking>,
+}
+
+#[derive(Debug, Default)]
+struct Nonblocking {
+    /// How many `TryAcquireClient`s need `O_NONBLOCK`.
+    users: usize,
+    /// The flags of `read` and `write` before `O_NONBLOCK` was set.
+    old_flags: (c_int, c_int),
 }
 
 #[derive(Debug)]
@@ -36,72 +70,40 @@ pub struct Acquired {
 
 impl Client {
     pub fn new(limit: usize) -> io::Result<Self> {
-        let pipes = create_pipe()?;
+        // Both ends are close-on-exec.
+        let (read, write) = io::pipe()?;
+        let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));
 
-        let mut client = unsafe { Self::from_fds(pipes[0], pipes[1]) };
-        client.owns = true;
+        // Children get `read` and `write`, so that `O_NONBLOCK` on the
+        // reopened fds doesn't reach them.
+        let (files, shares_flags) = match reopen(read.as_fd(), write.as_fd()) {
+            Some(files) => (files, false),
+            None => ((read.try_clone()?.into(), write.try_clone()?.into()), true),
+        };
 
-        client.init(limit)?;
-
-        Ok(client)
+        Self::with_limit(limit, files, Passing::Pipe { read, write }, shares_flags)
     }
 
     pub fn new_fifo(limit: usize) -> io::Result<Self> {
-        // Try a bunch of random file name in /tmp until we get a unique one,
-        // but don't try for too long.
-        let prefix = "/tmp/__rust_jobslot_fifo_";
+        let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
+        let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
 
-        let mut name = String::with_capacity(
-            prefix.len() +
-            // 32B for the max size of u128
-            32 +
-            // 1B for the null byte
-            1,
-        );
-        name.push_str(prefix);
+        let c_path = CString::new(path.as_os_str().as_bytes())?;
+        cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
+        let fifo = Fifo { path, owned: true };
 
-        for _ in 0..100 {
-            write!(&mut name, "{:x}\0", u128::new_random()?).unwrap();
+        let write = open_file_rw(&fifo.path)?;
+        let read = write.try_clone()?;
 
-            let res = cvt(unsafe {
-                libc::mkfifo(name.as_ptr() as *const _, libc::S_IRUSR | libc::S_IWUSR)
-            });
-
-            match res {
-                Ok(_) => {
-                    name.pop(); // chop off the trailing null
-                    let name = PathBuf::from(name);
-
-                    let file = open_file_rw(&name)?;
-
-                    let client = Self {
-                        read: file.try_clone()?,
-                        write: file,
-                        creation_arg: ClientCreationArg::Fifo(name.into_boxed_path()),
-                        owns: true,
-                    };
-
-                    client.init(limit)?;
-
-                    return Ok(client);
-                }
-                Err(err) => {
-                    if err.kind() == io::ErrorKind::AlreadyExists {
-                        name.truncate(prefix.len());
-                        continue;
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-
-        Err(io::Error::other(
-            "failed to find a unique name for a semaphore",
-        ))
+        Self::with_limit(limit, (read, write), Passing::Fifo(fifo), false)
     }
 
-    fn init(&self, limit: usize) -> io::Result<()> {
+    fn with_limit(
+        limit: usize,
+        (read, write): (File, File),
+        passing: Passing,
+        shares_flags: bool,
+    ) -> io::Result<Self> {
         // I don't think the character written here matters, but I could be
         // wrong!
         const BUFFER: [u8; 128] = [b'|'; 128];
@@ -109,12 +111,13 @@ impl Client {
         // Write without blocking, so that a limit beyond the pipe's capacity
         // returns an error instead of blocking forever: nothing reads from
         // the pipe yet.
-        set_nonblocking(self.write.as_raw_fd())?;
+        let old_flags = get_fd_flags(&write)?;
+        set_fd_flags(&write, old_flags | libc::O_NONBLOCK)?;
 
         let mut left = limit;
         while left > 0 {
             let n = left.min(BUFFER.len());
-            (&self.write).write_all(&BUFFER[..n]).map_err(|err| {
+            (&write).write_all(&BUFFER[..n]).map_err(|err| {
                 if err.kind() == io::ErrorKind::WouldBlock {
                     io::Error::new(
                         err.kind(),
@@ -127,7 +130,15 @@ impl Client {
             left -= n;
         }
 
-        set_blocking(self.write.as_raw_fd())
+        set_fd_flags(&write, old_flags)?;
+
+        Ok(Self {
+            read,
+            write,
+            passing,
+            shares_flags,
+            nonblocking: Mutex::default(),
+        })
     }
 
     pub unsafe fn open(var: &[u8]) -> Option<Self> {
@@ -142,36 +153,40 @@ impl Client {
     fn from_fifo(path: &Path) -> Option<Self> {
         let read = open_file_rw(path).ok()?;
 
-        if is_pipe(&read)? {
-            Some(Self {
-                read,
-                write: open_file_rw(path).ok()?,
-                creation_arg: ClientCreationArg::Fifo(path.into()),
-                owns: false,
-            })
-        } else {
-            None
+        if !is_pipe(&read)? {
+            return None;
         }
+
+        Some(Self {
+            write: read.try_clone().ok()?,
+            read,
+            passing: Passing::Fifo(Fifo {
+                path: path.into(),
+                owned: false,
+            }),
+            shares_flags: false,
+            nonblocking: Mutex::default(),
+        })
     }
 
     /// `--jobserver-auth=fd-for-R,fd-for-W`
     unsafe fn from_pipe(s: &str) -> Option<Self> {
         let (read, write) = s.split_once(',')?;
 
-        let read = read.parse().ok()?;
-        let write = write.parse().ok()?;
+        let read: RawFd = read.parse().ok()?;
+        let write: RawFd = write.parse().ok()?;
 
         // A negative fd means the jobserver is disabled for this process,
         // see GNU make's manual, "POSIX Jobserver Interaction". -1 isn't even
-        // a valid `File`.
+        // a valid `BorrowedFd`.
         if read < 0 || write < 0 {
             return None;
         }
 
-        let creation_arg = ClientCreationArg::Fds { read, write };
+        let passing = Passing::InheritedFds { read, write };
 
-        let read = ManuallyDrop::new(File::from_raw_fd(read));
-        let write = ManuallyDrop::new(File::from_raw_fd(write));
+        let read = File::from(BorrowedFd::borrow_raw(read).try_clone_to_owned().ok()?);
+        let write = File::from(BorrowedFd::borrow_raw(write).try_clone_to_owned().ok()?);
 
         // Ok so we've got two integers that look like file descriptors, but
         // for extra sanity checking let's see if they actually look like
@@ -180,62 +195,28 @@ impl Client {
         // If we're called from `make` *without* the leading + on our rule
         // then we'll have `MAKEFLAGS` env vars but won't actually have
         // access to the file descriptors.
-        match (
-            is_pipe(&read),
-            is_pipe(&write),
-            get_access_mode(&read),
-            get_access_mode(&write),
-        ) {
-            (
-                Some(true),
-                Some(true),
-                Some(libc::O_RDONLY) | Some(libc::O_RDWR),
-                Some(libc::O_WRONLY) | Some(libc::O_RDWR),
-            ) => {
-                // Optimization: Try converting it to a fifo by using /dev/fd
-                //
-                // On linux, opening `/dev/fd/$fd` returns a fd with a new file description,
-                // so we can set `O_NONBLOCK` on it without affecting other processes.
-                //
-                // On macOS, opening `/dev/fd/$fd` seems to be the same as `File::try_clone`.
-                //
-                // I tested this on macOS 14 and Linux 6.5.13
-                #[cfg(target_os = "linux")]
-                if let (Ok(read), Ok(write)) = (
-                    File::open(format!("/dev/fd/{}", read.as_raw_fd())),
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .open(format!("/dev/fd/{}", write.as_raw_fd())),
-                ) {
-                    return Some(Client {
-                        read,
-                        write,
-                        creation_arg,
-                        owns: false,
-                    });
-                }
+        let access_mode = |file| Some(get_fd_flags(file).ok()? & libc::O_ACCMODE);
 
-                let read = read.try_clone().ok()?;
-                let write = write.try_clone().ok()?;
-
-                Some(Self {
-                    read,
-                    write,
-                    creation_arg,
-                    owns: false,
-                })
-            }
-            _ => None,
+        if !is_pipe(&read)?
+            || !is_pipe(&write)?
+            || !matches!(access_mode(&read)?, libc::O_RDONLY | libc::O_RDWR)
+            || !matches!(access_mode(&write)?, libc::O_WRONLY | libc::O_RDWR)
+        {
+            return None;
         }
-    }
 
-    unsafe fn from_fds(read: c_int, write: c_int) -> Self {
-        Self {
-            read: File::from_raw_fd(read),
-            write: File::from_raw_fd(write),
-            creation_arg: ClientCreationArg::Fds { read, write },
-            owns: false,
-        }
+        let ((read, write), shares_flags) = match reopen(read.as_fd(), write.as_fd()) {
+            Some(files) => (files, false),
+            None => ((read, write), true),
+        };
+
+        Some(Self {
+            read,
+            write,
+            passing,
+            shares_flags,
+            nonblocking: Mutex::default(),
+        })
     }
 
     pub fn acquire(&self) -> io::Result<Acquired> {
@@ -245,7 +226,7 @@ impl Client {
                 return Ok(token);
             }
 
-            poll_for_readiness1(self.read.as_raw_fd())?;
+            wait_until_readable(&self.read)?;
         }
     }
 
@@ -267,13 +248,13 @@ impl Client {
         }
     }
 
-    /// `set_nonblocking` must be called prior to this call
+    /// `start_try_acquire` must be called prior to this call
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         self.acquire_allow_interrupts()
     }
 
-    pub fn get_read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
+    pub fn read_file(&self) -> &File {
+        &self.read
     }
 
     pub fn release(&self, data: Option<&Acquired>) -> io::Result<()> {
@@ -293,45 +274,33 @@ impl Client {
         }
     }
 
-    pub fn get_fifo(&self) -> Option<&Path> {
-        if let ClientCreationArg::Fifo(path) = &self.creation_arg {
-            Some(path)
-        } else {
-            None
-        }
-    }
-
     /// Makes the children `cmd` spawns able to reach this jobserver, and
     /// returns the `MAKEFLAGS` value that tells them how.
     ///
     /// A fifo is passed by its path, unless `fifo_as_fds`. Fds this client
     /// holds itself are close-on-exec, so a `pre_exec` hook clears that in
     /// the child. `cmd` may be spawned again later, even after every `Client`
-    /// is dropped, so the hook keeps `owner` (the client holding the fds)
-    /// alive for as long as `cmd` lives: otherwise the fd numbers could name
-    /// unrelated files by then, or nothing at all.
-    pub fn configure<Cmd, T>(&self, cmd: &mut Cmd, owner: &Arc<T>, fifo_as_fds: bool) -> OsString
-    where
-        Cmd: Command,
-        T: Send + Sync + 'static,
-    {
-        let (read, write, ours) = match &self.creation_arg {
-            ClientCreationArg::Fifo(path) if !fifo_as_fds => {
+    /// is dropped, so the hook keeps `self` alive for as long as `cmd` lives:
+    /// otherwise the fd numbers could name unrelated files by then, or
+    /// nothing at all.
+    pub fn configure<Cmd: Command>(self: &Arc<Self>, cmd: &mut Cmd, fifo_as_fds: bool) -> OsString {
+        let (read, write, ours) = match &self.passing {
+            Passing::Fifo(fifo) if !fifo_as_fds => {
                 let mut value = OsString::from("-j --jobserver-auth=fifo:");
-                value.push(path.as_os_str());
+                value.push(fifo.path.as_os_str());
                 return value;
             }
-            ClientCreationArg::Fifo(_) => (self.read.as_raw_fd(), self.write.as_raw_fd(), true),
-            // Inherited fds are expected to stay open across exec.
-            ClientCreationArg::Fds { read, write } => (*read, *write, self.owns),
+            Passing::Fifo(_) => (self.read.as_raw_fd(), self.write.as_raw_fd(), true),
+            Passing::Pipe { read, write } => (read.as_raw_fd(), write.as_raw_fd(), true),
+            Passing::InheritedFds { read, write } => (*read, *write, false),
         };
 
         if ours {
-            let owner = owner.clone();
+            let client = self.clone();
             let f = move || {
-                let _ = &owner;
-                set_cloexec(read, false)?;
-                set_cloexec(write, false)
+                let _ = &client;
+                clear_cloexec(read)?;
+                clear_cloexec(write)
             };
             unsafe { cmd.pre_exec(f) };
         }
@@ -347,78 +316,110 @@ impl Client {
     }
 
     pub fn available(&self) -> io::Result<usize> {
-        let mut len = MaybeUninit::<c_int>::uninit();
-        cvt(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, len.as_mut_ptr()) })?;
-        Ok(unsafe { len.assume_init() }.try_into().unwrap())
+        let mut len: c_int = 0;
+        cvt(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &raw mut len) })?;
+        Ok(len.try_into().unwrap())
     }
 
-    pub fn is_try_acquire_safe(&self) -> bool {
-        self.get_fifo().is_some()
+    pub fn shares_flags(&self) -> bool {
+        self.shares_flags
     }
 
-    pub fn set_nonblocking(&self) -> io::Result<()> {
-        set_nonblocking(self.read.as_raw_fd())?;
-        set_nonblocking(self.write.as_raw_fd())
+    fn nonblocking(&self) -> MutexGuard<'_, Nonblocking> {
+        self.nonblocking
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn set_blocking(&self) -> io::Result<()> {
-        set_blocking(self.read.as_raw_fd())?;
-        set_blocking(self.write.as_raw_fd())
+    /// Sets `O_NONBLOCK`, unless another user already did.
+    pub fn start_try_acquire(&self) -> io::Result<()> {
+        let mut nonblocking = self.nonblocking();
+
+        if nonblocking.users == 0 {
+            // `read` and `write` can share an open file description, so read
+            // the flags of both before changing any.
+            let (read, write) = (get_fd_flags(&self.read)?, get_fd_flags(&self.write)?);
+
+            set_fd_flags(&self.read, read | libc::O_NONBLOCK)?;
+            if let Err(err) = set_fd_flags(&self.write, write | libc::O_NONBLOCK) {
+                let _ = set_fd_flags(&self.read, read);
+                return Err(err);
+            }
+
+            nonblocking.old_flags = (read, write);
+        }
+
+        nonblocking.users += 1;
+        Ok(())
+    }
+
+    /// Restores the flags once the last user is gone.
+    pub fn stop_try_acquire(&self) -> io::Result<()> {
+        let mut nonblocking = self.nonblocking();
+        nonblocking.users -= 1;
+
+        if nonblocking.users == 0 {
+            let (read, write) = nonblocking.old_flags;
+            let res = set_fd_flags(&self.read, read);
+            set_fd_flags(&self.write, write)?;
+            res?;
+        }
+
+        Ok(())
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        if let Some(path) = self.get_fifo() {
-            if self.owns {
-                fs::remove_file(path).ok();
-            }
-        }
+/// Where to create a fifo: `dir`, unless its path can't be passed in
+/// `MAKEFLAGS` or means something else to a child in another directory.
+fn fifo_dir(dir: PathBuf) -> PathBuf {
+    let is_special = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'\\' | b'$');
+    if dir.is_relative() || dir.as_os_str().as_bytes().iter().any(is_special) {
+        PathBuf::from("/tmp")
+    } else {
+        dir
     }
+}
+
+/// Opens both ends of a pipe again, to get open file descriptions that no
+/// other process has: `O_NONBLOCK` on them affects nobody else.
+///
+/// It works on Linux, where opening `/dev/fd/$fd` creates a new open file
+/// description, if `/proc` is mounted.
+///
+/// On macOS, opening `/dev/fd/$fd` seems to be the same as `File::try_clone`.
+///
+/// I tested this on macOS 14 and Linux 6.5.13
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn reopen(read: BorrowedFd<'_>, write: BorrowedFd<'_>) -> Option<(File, File)> {
+    let path = |fd: BorrowedFd<'_>| format!("/dev/fd/{}", fd.as_raw_fd());
+
+    Some((
+        File::open(path(read)).ok()?,
+        fs::OpenOptions::new().write(true).open(path(write)).ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn reopen(_read: BorrowedFd<'_>, _write: BorrowedFd<'_>) -> Option<(File, File)> {
+    None
 }
 
 // start of syscalls
 
-/// Return fds that are cloexec
-fn create_pipe() -> io::Result<[RawFd; 2]> {
-    let mut pipes = [0; 2];
-
-    // Atomically-create-with-cloexec on Linux, which has had pipe2 since
-    // 2.6.27, older than any kernel Rust supports.
-    #[cfg(target_os = "linux")]
-    cvt(unsafe { libc::pipe2(pipes.as_mut_ptr(), libc::O_CLOEXEC) })?;
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        cvt(unsafe { libc::pipe(pipes.as_mut_ptr()) })?;
-
-        set_cloexec(pipes[0], true)?;
-        set_cloexec(pipes[1], true)?;
-    }
-
-    Ok(pipes)
-}
-
-fn set_cloexec(fd: c_int, set: bool) -> io::Result<()> {
-    // F_GETFD/F_SETFD can only ret/set FD_CLOEXEC
-    let flag = if set { libc::FD_CLOEXEC } else { 0 };
-    cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flag) })?;
+fn clear_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = cvt(unsafe { libc::fcntl(fd, libc::F_GETFD) })?;
+    cvt(unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) })?;
     Ok(())
 }
 
-fn set_fd_flags(fd: c_int, flags: c_int) -> io::Result<()> {
+fn get_fd_flags(file: &File) -> io::Result<c_int> {
+    cvt(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) })
+}
+
+fn set_fd_flags(file: &File, flags: c_int) -> io::Result<()> {
     // Safety: F_SETFL takes one and exactly one c_int flags.
-    cvt(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) })?;
-
+    cvt(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags) })?;
     Ok(())
-}
-
-fn set_nonblocking(fd: c_int) -> io::Result<()> {
-    set_fd_flags(fd, libc::O_NONBLOCK)
-}
-
-fn set_blocking(fd: c_int) -> io::Result<()> {
-    set_fd_flags(fd, 0)
 }
 
 fn cvt(t: c_int) -> io::Result<c_int> {
@@ -429,62 +430,25 @@ fn cvt(t: c_int) -> io::Result<c_int> {
     }
 }
 
-fn cvt_retry_on_interrupt(f: impl Fn() -> c_int) -> io::Result<c_int> {
-    loop {
-        match cvt(f()) {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            res => break res,
-        }
-    }
-}
-
 fn is_pipe(file: &File) -> Option<bool> {
     Some(file.metadata().ok()?.file_type().is_fifo())
 }
 
-fn get_access_mode(file: &File) -> Option<c_int> {
-    let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if ret == -1 {
-        return None;
-    }
-
-    Some(ret & libc::O_ACCMODE)
-}
-
-/// NOTE that this is a blocking syscall, it will block
-/// until the fd is ready.
-fn poll_for_readiness1(fd: RawFd) -> io::Result<()> {
-    let mut fds = [libc::pollfd {
-        fd,
+/// Blocks until reading from `file` returns something, which may also be an
+/// error.
+fn wait_until_readable(file: &File) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: file.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    }];
+    };
 
     loop {
-        let ret = poll(&mut fds, -1)?;
-        if ret != 0 && is_ready(fds[0].revents)? {
-            break Ok(());
+        match cvt(unsafe { libc::poll(&raw mut fd, 1, -1) }) {
+            Ok(_) => break Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => break Err(err),
         }
-    }
-}
-
-fn poll(fds: &mut [libc::pollfd], timeout: c_int) -> io::Result<c_int> {
-    let nfds: libc::nfds_t = fds.len().try_into().unwrap();
-    let fds = fds.as_mut_ptr();
-    cvt_retry_on_interrupt(move || unsafe { libc::poll(fds, nfds, timeout) })
-}
-
-fn is_ready(revents: libc::c_short) -> io::Result<bool> {
-    use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL};
-
-    match revents {
-        POLLERR | POLLHUP | POLLIN => Ok(true),
-        // This should be very rare
-        POLLNVAL => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "fd of is invalid",
-        )),
-        _ => Ok(false),
     }
 }
 
@@ -494,12 +458,71 @@ fn open_file_rw(file: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::Client;
+    use super::*;
+
+    fn is_nonblocking(file: &File) -> bool {
+        get_fd_flags(file).unwrap() & libc::O_NONBLOCK != 0
+    }
 
     #[test]
     fn negative_fds_disable_the_jobserver() {
         for var in ["-1,-1", "-2,-2", "0,-1", "-1,1"] {
             assert!(unsafe { Client::open(var.as_bytes()) }.is_none(), "{}", var);
         }
+    }
+
+    #[test]
+    fn fifo_dir_fits_in_makeflags() {
+        for dir in ["/var/folders/a_b/T/", "/tmp"] {
+            assert_eq!(fifo_dir(dir.into()), Path::new(dir));
+        }
+        for dir in ["", "tmp", "/a b", "/a\\b", "/$a"] {
+            assert_eq!(fifo_dir(dir.into()), Path::new("/tmp"), "{}", dir);
+        }
+    }
+
+    /// Children and make must not see the `O_NONBLOCK` of `try_acquire`,
+    /// unless the client says so.
+    #[test]
+    fn shares_flags_is_exact() {
+        let (read, write) = io::pipe().unwrap();
+        let var = format!("{},{}", read.as_raw_fd(), write.as_raw_fd());
+        let (read, write) = (File::from(OwnedFd::from(read)), OwnedFd::from(write).into());
+
+        let inherited = unsafe { Client::open(var.as_bytes()) }.unwrap();
+        inherited.start_try_acquire().unwrap();
+        assert!(is_nonblocking(&inherited.read) && is_nonblocking(&inherited.write));
+        assert_eq!(is_nonblocking(&read), inherited.shares_flags());
+        assert_eq!(is_nonblocking(&write), inherited.shares_flags());
+
+        let created = Client::new(1).unwrap();
+        let Passing::Pipe { read, write } = &created.passing else {
+            panic!("{:?}", created);
+        };
+        let read = File::from(read.try_clone().unwrap());
+        let write = File::from(write.try_clone().unwrap());
+        created.start_try_acquire().unwrap();
+        assert!(is_nonblocking(&created.read) && is_nonblocking(&created.write));
+        assert_eq!(is_nonblocking(&read), created.shares_flags());
+        assert_eq!(is_nonblocking(&write), created.shares_flags());
+
+        #[cfg(target_os = "linux")]
+        assert!(!inherited.shares_flags() && !created.shares_flags());
+    }
+
+    /// make 4.3 sets `O_NONBLOCK` on the read end of its pipe itself.
+    #[test]
+    fn stop_try_acquire_restores_the_flags() {
+        let client = Client::new(1).unwrap();
+        let old = get_fd_flags(&client.read).unwrap();
+        set_fd_flags(&client.read, old | libc::O_NONBLOCK).unwrap();
+
+        client.start_try_acquire().unwrap();
+        client.start_try_acquire().unwrap();
+        client.stop_try_acquire().unwrap();
+        assert!(is_nonblocking(&client.read) && is_nonblocking(&client.write));
+
+        client.stop_try_acquire().unwrap();
+        assert!(is_nonblocking(&client.read) && !is_nonblocking(&client.write));
     }
 }
