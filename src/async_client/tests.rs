@@ -139,6 +139,13 @@ fn check_dropping_a_waiter(client: Client) {
 
     drop(token_tx);
     releaser.join().unwrap();
+
+    // Only `client` and `async_client` are left: no waiter leaks its state.
+    let start = Instant::now();
+    while Arc::strong_count(&client.0) != 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::yield_now();
+    }
 }
 
 /// Waking can run any code.

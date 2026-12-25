@@ -16,8 +16,6 @@ use crate::{create_with_random_name, Command};
 mod async_client;
 #[cfg(feature = "tokio")]
 pub use async_client::AsyncClient;
-#[cfg(feature = "tokio")]
-mod cancellable_read;
 
 #[derive(Debug)]
 struct FifoPath {
@@ -280,8 +278,10 @@ impl Client {
         //
         // If that turns out to not be the case we'll get an error anyway!
         let byte = data.map(|d| d.byte).unwrap_or(b'+');
-        // Unlike `write`, it retries if a signal interrupts it.
-        (&self.write).write_all(&[byte])
+        match (&self.write).write(&[byte])? {
+            1 => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        }
     }
 
     /// Makes the children `cmd` spawns able to reach this jobserver, and
@@ -396,34 +396,7 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     n.try_into().map_err(|_| io::Error::last_os_error())
 }
 
-/// Like `read`, but never blocks, even without `O_NONBLOCK`.
-#[cfg(target_os = "dragonfly")]
-fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
-    const O_FNONBLOCKING: c_int = 0x80000;
-    extern "C" {
-        fn extpread(
-            fd: c_int,
-            buf: *mut libc::c_void,
-            nbytes: libc::size_t,
-            flags: c_int,
-            offset: libc::off_t,
-        ) -> libc::ssize_t;
-    }
-
-    // The offset is -1, since a pipe has none.
-    let n = unsafe {
-        extpread(
-            file.as_raw_fd(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            O_FNONBLOCKING,
-            -1,
-        )
-    };
-    n.try_into().map_err(|_| io::Error::last_os_error())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "dragonfly")))]
+#[cfg(not(target_os = "linux"))]
 fn read_nowait(_: &File, _: &mut [u8]) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -499,17 +472,6 @@ mod tests {
             ));
         }
         assert!(is_nonblocking(created.non_blocking_read.as_ref().unwrap()));
-    }
-
-    /// `extpread` works for a pipe and a fifo.
-    #[cfg(all(target_os = "dragonfly", feature = "tokio"))]
-    #[test]
-    fn try_acquire_from_shared_fds() {
-        for fifo in [false, true] {
-            let client = Client::new_shared(1, fifo).unwrap();
-            assert!(client.try_acquire().unwrap().is_some());
-            assert!(client.try_acquire().unwrap().is_none());
-        }
     }
 
     #[test]
