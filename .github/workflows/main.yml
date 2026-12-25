@@ -21,7 +21,10 @@ jobs:
         shell: bash
     name: Test
     runs-on: ${{ matrix.os }}
+    # The make tests wait forever if they break. Don't hold the runner for 6 h.
+    timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
         rust: [stable, beta, nightly]
