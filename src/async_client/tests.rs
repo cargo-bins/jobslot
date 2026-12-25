@@ -228,3 +228,29 @@ async fn futures_are_send_and_sync() {
     check(async_client(&client).acquire());
     check(async_client(&client).acquire_owned());
 }
+// Add to src/async_client/tests.rs, run under Wine with a timeout: hung in 4 of 16 runs on c933f9e, 0 of 16 with the patch
+#[tokio::test]
+async fn zz_forgotten_future() {
+    let client = Client::new(1).unwrap();
+    let token = client.acquire().unwrap();
+    let ac = async_client(&client);
+    let mut fut = Box::pin(ac.acquire());
+    assert!(fut.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    std::mem::forget(fut);
+    drop(token);
+    // drop(token) released it: the pool may already have it; use a second wait that stays pending
+    std::thread::sleep(Duration::from_millis(100));
+    let mut fut = Box::pin(ac.acquire());
+    let p = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    println!("second pending: {}", p.is_pending());
+    std::mem::forget(fut);
+    drop(ac);
+    drop(client);
+    std::thread::sleep(Duration::from_millis(100));
+    // Unrelated jobservers, one of which reuses the handle value
+    let new: Vec<_> = (0..8).map(|_| Client::new(1).unwrap()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let avail: Vec<_> = new.iter().map(|c| c.available().unwrap()).collect();
+    println!("available: {avail:?}");
+    assert!(avail.iter().all(|&a| a == 1));
+}
