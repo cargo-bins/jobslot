@@ -16,7 +16,7 @@ use crate::{Acquired, Client};
 /// Any number of tasks can wait for a token on the same `AsyncAcquireClient`,
 /// and any number of `AsyncAcquireClient` can use the same jobserver.
 ///
-/// On Windows, and for a pipe that [`Client::into_try_acquire_client`] refuses,
+/// On Windows, and for a pipe that [`Client::try_acquire`] refuses,
 /// a thread waits for the jobserver while there are tasks that wait for a
 /// token.
 #[derive(Debug)]

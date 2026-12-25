@@ -173,6 +173,10 @@ async fn shared_pipe_stays_blocking() {
         flags & libc::O_NONBLOCK != 0
     };
 
+    assert_eq!(
+        client.try_acquire().unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
     let _token = async_client.acquire().await.unwrap();
     assert!(!is_nonblocking());
 

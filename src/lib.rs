@@ -35,8 +35,8 @@
 //!  - Works with `tokio::process::Command` or any other type that implements
 //!    [`Command`]
 //!  - `AsyncAcquireClient` waits for a token without blocking the thread
-//!  - [`TryAcquireClient`] and `AsyncAcquireClient` replace the helper thread,
-//!    and never need a signal handler
+//!  - [`Client::try_acquire`] and `AsyncAcquireClient` replace the helper
+//!    thread, and never need a signal handler
 //!
 //! ## Examples
 //!
@@ -125,7 +125,7 @@
 // the `docsrs` configuration attribute is defined
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
+use std::{env, ffi, io, process, sync::Arc};
 
 cfg_select! {
     unix => {
@@ -501,6 +501,29 @@ impl Client {
         Ok(Acquired::new(self, data))
     }
 
+    /// Similar to [`Client::acquire`], but returns `Ok(None)` instead of
+    /// blocking, if there is no token available.
+    ///
+    /// # Errors
+    ///
+    /// On unix, it returns [`io::ErrorKind::Unsupported`] for an anonymous pipe
+    /// from another process, unless this crate can open it again to get file
+    /// descriptors of its own, which usually works on Linux. Otherwise it would
+    /// need `O_NONBLOCK` on file descriptors that other processes share, which
+    /// breaks make < 4.4.
+    pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
+        if !self.0.can_try_acquire() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "`try_acquire` needs `O_NONBLOCK` on the jobserver's anonymous pipe, \
+                 which other processes share, and this breaks make < 4.4",
+            ));
+        }
+
+        let data = self.0.try_acquire()?;
+        Ok(data.map(|data| Acquired::new(self, data)))
+    }
+
     /// Returns amount of tokens in the read-side pipe.
     ///
     /// # Return value
@@ -568,6 +591,13 @@ impl Client {
         Ok(())
     }
 
+    /// Similar to [`Client::try_acquire`], but like [`Client::acquire_raw`] it
+    /// doesn't return an RAII helper. Returns whether it acquired a token.
+    pub fn try_acquire_raw(&self) -> io::Result<bool> {
+        let acquired = self.try_acquire()?;
+        Ok(acquired.map(Acquired::drop_without_releasing).is_some())
+    }
+
     /// Releases a jobserver token back to the original jobserver.
     ///
     /// This is intended to be paired with `acquire_raw` if it was called, but
@@ -576,21 +606,6 @@ impl Client {
     pub fn release_raw(&self) -> io::Result<()> {
         self.0.release(None)?;
         Ok(())
-    }
-
-    /// Get [`TryAcquireClient`], which supports non-blocking acquire.
-    ///
-    /// # Errors
-    ///
-    /// It returns [`IntoTryAcquireClientError::IncompatibleWithOlderMake`] for
-    /// an anonymous pipe from another process, unless this crate can open it
-    /// again to get file descriptors of its own, which usually works on Linux.
-    pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
-        if self.0.can_try_acquire() {
-            Ok(TryAcquireClient(self))
-        } else {
-            Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(self))
-        }
     }
 }
 
@@ -633,64 +648,11 @@ impl Drop for Acquired {
     }
 }
 
-/// Possible errors for [`Client::into_try_acquire_client`]
-#[derive(Debug)]
-pub enum IntoTryAcquireClientError {
-    /// [`TryAcquireClient::try_acquire`] requires setting `O_NONBLOCK`, and
-    /// other processes share the file descriptors of this jobserver's anonymous
-    /// pipe, so it would affect them, too, which breaks make < `4.4`.
-    ///
-    /// This only happens on unix.
-    IncompatibleWithOlderMake(Client),
-}
-
-impl fmt::Display for IntoTryAcquireClientError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "`TryAcquireClient` needs `O_NONBLOCK` on the jobserver's anonymous pipe, \
-             which other processes share, and this breaks make < 4.4",
-        )
-    }
-}
-
-impl StdError for IntoTryAcquireClientError {}
-
-/// Extension of [`Client`] that supports non-blocking acquire.
-#[derive(Debug)]
-pub struct TryAcquireClient(Client);
-
-impl ops::Deref for TryAcquireClient {
-    type Target = Client;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TryAcquireClient {
-    /// Similar to [`Client::acquire`], but returns `Ok(None)`
-    /// instead of blocking, if there is no token available.
-    pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        let data = self.0 .0.try_acquire()?;
-        Ok(data.map(|data| Acquired::new(self, data)))
-    }
-
-    /// Similar to [`Client::acquire_raw`], but returns `Ok(false)`
-    /// instead of blocking, if there is no token available.
-    pub fn try_acquire_raw(&self) -> io::Result<bool> {
-        Ok(self.0 .0.try_acquire()?.is_some())
-    }
-
-    /// Get back to [`Client`].
-    pub fn into_inner(self) -> Client {
-        self.0
-    }
-}
-
+/// The fd to wait for until [`Client::try_acquire`] may get a token.
 #[cfg(unix)]
-impl std::os::unix::prelude::AsRawFd for TryAcquireClient {
+impl std::os::unix::prelude::AsRawFd for Client {
     fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
-        self.0 .0.read_file().as_raw_fd()
+        self.0.read_file().as_raw_fd()
     }
 }
 

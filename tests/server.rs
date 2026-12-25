@@ -81,17 +81,16 @@ async fn server_smoke() {
     drop(c.acquire().unwrap());
     drop(c.acquire().unwrap());
 
-    let client = c.into_try_acquire_client().unwrap();
-    drop(client.try_acquire().unwrap().unwrap());
-    drop(client.try_acquire().unwrap().unwrap());
+    drop(c.try_acquire().unwrap().unwrap());
+    drop(c.try_acquire().unwrap().unwrap());
 
-    assert!(client.try_acquire_raw().unwrap());
-    assert!(!client.try_acquire_raw().unwrap());
-    client.release_raw().unwrap();
+    assert!(c.try_acquire_raw().unwrap());
+    assert!(!c.try_acquire_raw().unwrap());
+    c.release_raw().unwrap();
 
     #[cfg(any(feature = "tokio", not(unix)))]
     {
-        let client = AsyncAcquireClient::new(client.clone()).unwrap();
+        let client = AsyncAcquireClient::new(c).unwrap();
         drop(client.acquire().await.unwrap());
         drop(client.acquire_owned().await.unwrap());
     }
@@ -104,14 +103,13 @@ async fn server_multiple() {
     let b = c.acquire().unwrap();
     drop((a, b));
 
-    let client = c.into_try_acquire_client().unwrap();
-    let a = client.try_acquire().unwrap().unwrap();
-    let b = client.try_acquire().unwrap().unwrap();
+    let a = c.try_acquire().unwrap().unwrap();
+    let b = c.try_acquire().unwrap().unwrap();
     drop((a, b));
 
     #[cfg(any(feature = "tokio", not(unix)))]
     {
-        let client = AsyncAcquireClient::new(client.clone()).unwrap();
+        let client = AsyncAcquireClient::new(c).unwrap();
         let a = client.acquire().await.unwrap();
         let b = client.acquire().await.unwrap();
         drop((a, b))
@@ -271,8 +269,6 @@ fn zero_client() {
             }
         }
     });
-
-    let client = client.into_try_acquire_client().unwrap();
 
     for _ in 0..1000 {
         assert!(client.try_acquire().unwrap().is_none());
