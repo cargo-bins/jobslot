@@ -2,7 +2,7 @@ use std::{
     ffi::{CStr, CString, OsString},
     future::Future,
     io,
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
     pin::Pin,
     ptr,
@@ -300,17 +300,19 @@ impl Waiters {
 
     /// Returns `None` if `recheck` was signaled. Then no token was taken.
     fn wait(&self) -> io::Result<Option<Acquired>> {
-        const RECHECK: u32 = WAIT_OBJECT_0 + 1;
+        // If both are signaled, the first one wins: don't take a token that
+        // nobody may need anymore.
+        const ACQUIRED: u32 = WAIT_OBJECT_0 + 1;
 
         let handles = [
-            self.client.sem.as_raw_handle(),
             self.recheck.as_raw_handle(),
+            self.client.sem.as_raw_handle(),
         ];
         let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
 
         match r {
-            WAIT_OBJECT_0 => Ok(Some(Acquired)),
-            RECHECK => Ok(None),
+            WAIT_OBJECT_0 => Ok(None),
+            ACQUIRED => Ok(Some(Acquired)),
             _ => Err(io::Error::last_os_error()),
         }
     }
@@ -333,7 +335,10 @@ impl Future for AcquireFuture<'_> {
             let index = queue.index_of(id);
 
             if queue.waiters[index].result.is_none() {
-                queue.waiters[index].waker.clone_from(cx.waker());
+                let old = mem::replace(&mut queue.waiters[index].waker, cx.waker().clone());
+                // Dropping a waker can run any code, so don't hold the lock.
+                drop(queue);
+                drop(old);
                 return Poll::Pending;
             }
 
@@ -341,10 +346,6 @@ impl Future for AcquireFuture<'_> {
             drop(queue);
             self.id = None;
             return Poll::Ready(waiter.result.unwrap());
-        }
-
-        if let Some(acquired) = self.waiters.client.try_acquire()? {
-            return Poll::Ready(Ok(acquired));
         }
 
         self.id = Some(self.waiters.add(cx.waker().clone())?);

@@ -61,7 +61,15 @@ impl AsyncAcquireClient {
     /// Async version of [`crate::Client::acquire`]
     ///
     /// It is cancel safe: dropping the future doesn't lose a token.
+    ///
+    /// On Windows, a future that waits can get a token even if nobody polls it.
+    /// So don't keep one around without polling it: nobody else can use that
+    /// token until the future is dropped.
     pub async fn acquire(&self) -> io::Result<Acquired> {
+        if let Some(acquired) = self.try_acquire()? {
+            return Ok(acquired);
+        }
+
         #[cfg(unix)]
         loop {
             let mut ready_guard = self.read.readable().await?;

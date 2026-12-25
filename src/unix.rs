@@ -59,8 +59,8 @@ pub struct Client {
 struct Nonblocking {
     /// How many `TryAcquireClient`s need `O_NONBLOCK`.
     users: usize,
-    /// The flags of `read` and `write` before `O_NONBLOCK` was set.
-    old_flags: (c_int, c_int),
+    /// Whether this client set `O_NONBLOCK`, so it has to clear it.
+    set_by_us: bool,
 }
 
 #[derive(Debug)]
@@ -331,38 +331,30 @@ impl Client {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets `O_NONBLOCK`, unless another user already did.
+    /// Sets `O_NONBLOCK` on `read`, unless it is set already.
     pub fn start_try_acquire(&self) -> io::Result<()> {
         let mut nonblocking = self.nonblocking();
 
         if nonblocking.users == 0 {
-            // `read` and `write` can share an open file description, so read
-            // the flags of both before changing any.
-            let (read, write) = (get_fd_flags(&self.read)?, get_fd_flags(&self.write)?);
-
-            set_fd_flags(&self.read, read | libc::O_NONBLOCK)?;
-            if let Err(err) = set_fd_flags(&self.write, write | libc::O_NONBLOCK) {
-                let _ = set_fd_flags(&self.read, read);
-                return Err(err);
+            let flags = get_fd_flags(&self.read)?;
+            nonblocking.set_by_us = flags & libc::O_NONBLOCK == 0;
+            if nonblocking.set_by_us {
+                set_fd_flags(&self.read, flags | libc::O_NONBLOCK)?;
             }
-
-            nonblocking.old_flags = (read, write);
         }
 
         nonblocking.users += 1;
         Ok(())
     }
 
-    /// Restores the flags once the last user is gone.
+    /// Clears `O_NONBLOCK` once the last user is gone, if this client set it.
     pub fn stop_try_acquire(&self) -> io::Result<()> {
         let mut nonblocking = self.nonblocking();
         nonblocking.users -= 1;
 
-        if nonblocking.users == 0 {
-            let (read, write) = nonblocking.old_flags;
-            let res = set_fd_flags(&self.read, read);
-            set_fd_flags(&self.write, write)?;
-            res?;
+        if nonblocking.users == 0 && nonblocking.set_by_us {
+            let flags = get_fd_flags(&self.read)?;
+            set_fd_flags(&self.read, flags & !libc::O_NONBLOCK)?;
         }
 
         Ok(())
@@ -487,32 +479,57 @@ mod tests {
     fn shares_flags_is_exact() {
         let (read, write) = io::pipe().unwrap();
         let var = format!("{},{}", read.as_raw_fd(), write.as_raw_fd());
-        let (read, write) = (File::from(OwnedFd::from(read)), OwnedFd::from(write).into());
+        let read = File::from(OwnedFd::from(read));
 
         let inherited = unsafe { Client::open(var.as_bytes()) }.unwrap();
         inherited.start_try_acquire().unwrap();
-        assert!(is_nonblocking(&inherited.read) && is_nonblocking(&inherited.write));
+        assert!(is_nonblocking(&inherited.read));
         assert_eq!(is_nonblocking(&read), inherited.shares_flags());
-        assert_eq!(is_nonblocking(&write), inherited.shares_flags());
 
         let created = Client::new(1).unwrap();
-        let Passing::Pipe { read, write } = &created.passing else {
+        let Passing::Pipe { read, .. } = &created.passing else {
             panic!("{:?}", created);
         };
         let read = File::from(read.try_clone().unwrap());
-        let write = File::from(write.try_clone().unwrap());
         created.start_try_acquire().unwrap();
-        assert!(is_nonblocking(&created.read) && is_nonblocking(&created.write));
+        assert!(is_nonblocking(&created.read));
         assert_eq!(is_nonblocking(&read), created.shares_flags());
-        assert_eq!(is_nonblocking(&write), created.shares_flags());
 
         #[cfg(target_os = "linux")]
         assert!(!inherited.shares_flags() && !created.shares_flags());
     }
 
+    /// Several clients of a pipe that can't be opened again
+    #[test]
+    fn overlapping_clients_leave_the_pipe_blocking() {
+        let (read, write) = io::pipe().unwrap();
+        let read = File::from(OwnedFd::from(read));
+        let write = File::from(OwnedFd::from(write));
+
+        let shared_client = || Client {
+            read: read.try_clone().unwrap(),
+            write: write.try_clone().unwrap(),
+            passing: Passing::InheritedFds {
+                read: read.as_raw_fd(),
+                write: write.as_raw_fd(),
+            },
+            shares_flags: true,
+            nonblocking: Mutex::default(),
+        };
+        let (a, b) = (shared_client(), shared_client());
+
+        a.start_try_acquire().unwrap();
+        b.start_try_acquire().unwrap();
+        assert!(is_nonblocking(&read));
+
+        a.stop_try_acquire().unwrap();
+        b.stop_try_acquire().unwrap();
+        assert!(!is_nonblocking(&read));
+    }
+
     /// make 4.3 sets `O_NONBLOCK` on the read end of its pipe itself.
     #[test]
-    fn stop_try_acquire_restores_the_flags() {
+    fn stop_try_acquire_keeps_a_flag_it_did_not_set() {
         let client = Client::new(1).unwrap();
         let old = get_fd_flags(&client.read).unwrap();
         set_fd_flags(&client.read, old | libc::O_NONBLOCK).unwrap();
@@ -520,9 +537,9 @@ mod tests {
         client.start_try_acquire().unwrap();
         client.start_try_acquire().unwrap();
         client.stop_try_acquire().unwrap();
-        assert!(is_nonblocking(&client.read) && is_nonblocking(&client.write));
+        assert!(is_nonblocking(&client.read));
 
         client.stop_try_acquire().unwrap();
-        assert!(is_nonblocking(&client.read) && !is_nonblocking(&client.write));
+        assert!(is_nonblocking(&client.read));
     }
 }

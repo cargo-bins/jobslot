@@ -69,6 +69,16 @@ async fn many_async_clients_for_one_jobserver() {
 }
 
 #[tokio::test]
+async fn first_poll_takes_a_token_if_there_is_one() {
+    let client = Client::new(1).unwrap();
+    let async_client = async_client(&client);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let acquire = std::pin::pin!(async_client.acquire());
+    assert!(acquire.poll(&mut cx).is_ready());
+}
+
+#[tokio::test]
 async fn dropping_a_waiter_loses_no_token() {
     let client = Client::new(1).unwrap();
     let async_client = async_client(&client);
