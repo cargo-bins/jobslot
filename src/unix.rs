@@ -16,11 +16,8 @@ use crate::{create_with_random_name, Command};
 mod async_client;
 #[cfg(feature = "tokio")]
 pub use async_client::AsyncClient;
-<<<<<<< HEAD
-=======
 #[cfg(feature = "tokio")]
 mod cancellable_read;
->>>>>>> claude/macos-cancel-read
 
 #[derive(Debug)]
 struct FifoPath {
@@ -404,9 +401,6 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     n.try_into().map_err(|_| io::Error::last_os_error())
 }
 
-<<<<<<< HEAD
-#[cfg(not(target_os = "linux"))]
-=======
 /// Like `read`, but never blocks, even without `O_NONBLOCK`.
 #[cfg(target_os = "dragonfly")]
 fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
@@ -435,7 +429,6 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "dragonfly")))]
->>>>>>> claude/macos-cancel-read
 fn read_nowait(_: &File, _: &mut [u8]) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }

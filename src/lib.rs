@@ -500,10 +500,7 @@ impl Client {
     /// on them, but other processes share them, and this breaks make < 4.4. On
     /// Linux, this only happens if `/dev/fd` can't be opened, and the kernel is
     /// older than 6.4 or the pipe is a fifo, like the one of [`Client::new`].
-<<<<<<< HEAD
-=======
     /// It never happens on DragonFly BSD.
->>>>>>> claude/macos-cancel-read
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         let data = self.0.try_acquire()?;
         Ok(data.map(|data| Acquired::new(self, data)))
