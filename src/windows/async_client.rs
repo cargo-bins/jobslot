@@ -147,45 +147,114 @@ unsafe extern "system" fn on_acquired(
 
 static LATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+
 #[cfg(test)]
 mod tmp {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::{
+        collections::BTreeMap,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateSemaphoreW, ReleaseSemaphore, WaitForSingleObject, WaitForThreadpoolWaitCallbacks,
+    };
+
+    struct Round {
+        sem: usize,
+        ran: AtomicUsize,
+        /// 0: nobody, 1: callback ran first, 2: drop came first
+        owner: AtomicUsize,
+        callback_closes: AtomicBool,
+    }
+
+    unsafe extern "system" fn cb(
+        _: PTP_CALLBACK_INSTANCE,
+        ctx: *mut c_void,
+        wait: PTP_WAIT,
+        _: u32,
+    ) {
+        let r = &*ctx.cast::<Round>();
+        if r.callback_closes.load(SeqCst)
+            && r.owner.compare_exchange(0, 1, SeqCst, SeqCst).is_err()
+        {
+            CloseThreadpoolWait(wait);
+        }
+        r.ran.fetch_add(1, SeqCst);
+        ReleaseSemaphore(r.sem as _, 1, ptr::null_mut());
+    }
+
+    fn variant(name: &str, rounds: usize) {
+        unsafe {
+            let sem = CreateSemaphoreW(ptr::null(), 1, 10, ptr::null());
+            let mut stats = BTreeMap::<(i32, usize, bool), usize>::new();
+            let mut lost = 0;
+            let mut max = Duration::ZERO;
+            for i in 0..rounds {
+                assert_eq!(WaitForSingleObject(sem, 1000), 0);
+                let r: &'static Round = Box::leak(Box::new(Round {
+                    sem: sem as usize,
+                    ran: AtomicUsize::new(0),
+                    owner: AtomicUsize::new(0),
+                    callback_closes: AtomicBool::new(name == "callback_closes"),
+                }));
+                let w = CreateThreadpoolWait(
+                    Some(cb),
+                    (r as *const Round).cast_mut().cast(),
+                    ptr::null(),
+                );
+                SetThreadpoolWait(w, sem, ptr::null());
+                for _ in 0..i % 7 * 100 {
+                    std::hint::spin_loop();
+                }
+                ReleaseSemaphore(sem, 1, ptr::null_mut());
+                for _ in 0..i % 100 * 5 {
+                    std::hint::spin_loop();
+                }
+                let start = Instant::now();
+                let ret = SetThreadpoolWaitEx(w, ptr::null_mut(), ptr::null(), ptr::null_mut());
+                match name {
+                    "close" => CloseThreadpoolWait(w),
+                    "wait_close" => {
+                        WaitForThreadpoolWaitCallbacks(w, 0);
+                        CloseThreadpoolWait(w);
+                    }
+                    "callback_closes" => {
+                        if ret != 0 || r.owner.compare_exchange(0, 2, SeqCst, SeqCst).is_err() {
+                            CloseThreadpoolWait(w);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                max = max.max(start.elapsed());
+                let mut is_lost = false;
+                loop {
+                    if WaitForSingleObject(sem, 0) == 0 {
+                        ReleaseSemaphore(sem, 1, ptr::null_mut());
+                        break;
+                    }
+                    if start.elapsed() > Duration::from_millis(500) {
+                        is_lost = true;
+                        ReleaseSemaphore(sem, 1, ptr::null_mut());
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                *stats.entry((ret, r.ran.load(SeqCst), is_lost)).or_default() += 1;
+                lost += usize::from(is_lost);
+                if lost >= 20 {
+                    println!("RESULT {name}: stopped after {i} rounds");
+                    break;
+                }
+            }
+            println!("RESULT {name}: (returned, callbacks, lost): count = {stats:?}, longest {max:?}");
+        }
+    }
 
     #[test]
     fn tmp_stress() {
-        let client = Client::new(1).unwrap();
-        let late_before = LATE.load(std::sync::atomic::Ordering::Relaxed);
-        let (mut ready, mut max) = (0, Duration::ZERO);
-        let rounds = 400_000;
-        for i in 0..rounds {
-            let token = client.acquire().unwrap();
-            let wait = Wait::new(&client).unwrap();
-            for _ in 0..i % 7 * 100 {
-                std::hint::spin_loop();
-            }
-            drop(token);
-            for _ in 0..i % 100 * 5 {
-                std::hint::spin_loop();
-            }
-            if i % 3 == 0 {
-                let mut cx = Context::from_waker(Waker::noop());
-                ready += usize::from(wait.poll_acquired(&mut cx).is_ready());
-            }
-            let start = Instant::now();
-            drop(wait);
-            max = max.max(start.elapsed());
-            while client.available().unwrap() != 1 {
-                assert!(start.elapsed() < Duration::from_secs(10), "lost in round {i}");
-                std::thread::yield_now();
-            }
-        }
-        let start = Instant::now();
-        while Arc::strong_count(&client.0) != 1 {
-            assert!(start.elapsed() < Duration::from_secs(10), "leak");
-            std::thread::yield_now();
-        }
-        let late = LATE.load(std::sync::atomic::Ordering::Relaxed) - late_before;
-        println!("RESULT ok: {rounds} rounds, {late} after the pool took the token, {ready} ready, longest drop {max:?}");
+        variant("close", 300_000);
+        variant("wait_close", 300_000);
+        variant("callback_closes", 300_000);
     }
 }
