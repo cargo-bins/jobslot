@@ -38,7 +38,8 @@ impl AsyncClient {
 /// A wait for the semaphore on the system's thread pool. It takes at most one
 /// token.
 ///
-/// Wine 11 has no `SetThreadpoolWaitEx`, so dropping this crashes there.
+/// Wine 11 has no `SetThreadpoolWaitEx`, so dropping this before it got a token
+/// crashes there.
 #[derive(Debug)]
 struct Wait {
     pool_wait: PTP_WAIT,
@@ -123,7 +124,7 @@ impl Drop for Wait {
             if is_cancelled != 0 {
                 // `on_acquired` never runs, so do its cleanup here.
                 CloseThreadpoolWait(self.pool_wait);
-                drop(Arc::from_raw(Arc::as_ptr(&self.state)));
+                Arc::decrement_strong_count(Arc::as_ptr(&self.state));
             }
             // Else the thread pool took a token, and `on_acquired` is about to
             // run and releases it. Closing `pool_wait` here could stop that.
@@ -138,10 +139,10 @@ unsafe extern "system" fn on_acquired(
     pool_wait: PTP_WAIT,
     _result: u32,
 ) {
-    // SAFETY: It is from `Arc::into_raw`, and this runs at most once. If the
-    // future is gone, this is the last reference and releases the token.
-    let state = unsafe { Arc::from_raw(state.cast_const().cast::<Mutex<State>>()) };
     let waker = {
+        // SAFETY: It is from `Arc::into_raw`, and this runs at most once. If
+        // the future is gone, this is the last reference and releases the token.
+        let state = unsafe { Arc::from_raw(state.cast_const().cast::<Mutex<State>>()) };
         let mut state = lock(&state);
         state.has_run = true;
         state.acquired = Some(Acquired::new(&state.client, imp::Acquired));
