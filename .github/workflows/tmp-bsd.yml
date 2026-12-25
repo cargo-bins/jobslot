@@ -1,0 +1,45 @@
+name: tmp-bsd
+on:
+  push:
+    branches: [claude/tmp-windows-threadpool-test]
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [freebsd, netbsd, openbsd, dragonfly]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain add nightly --no-self-update --profile minimal -c rust-src && rustup default nightly
+      - run: |
+          var=CARGO_TARGET_X86_64_UNKNOWN_$(echo ${{ matrix.os }} | tr a-z A-Z)_LINKER
+          export LINK_DIR=$PWD/tmp-link
+          env $var=$PWD/tmp-save-link.sh cargo test -Zbuild-std --all-features --lib --no-run --target x86_64-unknown-${{ matrix.os }}
+          cat > tmp-run.sh <<'X'
+          set -e
+          uname -a
+          cd tmp-link
+          cc -o ../t $(cat args)
+          cd ..
+          ./t
+          i=0
+          while [ $i -lt 60 ]; do ./t -q > log 2>&1 || { cat log; exit 1; }; i=$((i+1)); done
+          echo "RESULT ok: 60 more runs"
+          X
+      - if: matrix.os == 'freebsd'
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with: { copyback: false, run: sh tmp-run.sh }
+      - if: matrix.os == 'netbsd'
+        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1
+        with: { copyback: false, run: sh tmp-run.sh }
+      - if: matrix.os == 'openbsd'
+        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1
+        with: { copyback: false, run: sh tmp-run.sh }
+      - if: matrix.os == 'dragonfly'
+        uses: vmactions/dragonflybsd-vm@84881684c8771163f1dd37820a358aa3cd8bc2f2 # v1
+        with: { copyback: false, run: sh tmp-run.sh }

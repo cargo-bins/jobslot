@@ -10,12 +10,17 @@ use std::{
 
 use libc::c_int;
 
-use crate::{random_u128, Command};
+use crate::{create_with_random_name, Command};
 
 #[cfg(feature = "tokio")]
 mod async_client;
 #[cfg(feature = "tokio")]
 pub use async_client::AsyncClient;
+<<<<<<< HEAD
+=======
+#[cfg(feature = "tokio")]
+mod cancellable_read;
+>>>>>>> claude/macos-cancel-read
 
 #[derive(Debug)]
 struct FifoPath {
@@ -26,12 +31,15 @@ struct FifoPath {
 
 impl FifoPath {
     fn create() -> io::Result<Self> {
-        let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
-        let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
+        let dir = fifo_dir(env::temp_dir());
 
-        let c_path = CString::new(path.as_os_str().as_bytes())?;
-        cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
-        Ok(Self { path, owned: true })
+        create_with_random_name("__rust_jobslot_fifo_", |name| {
+            let path = dir.join(name).into_boxed_path();
+
+            let c_path = CString::new(path.as_os_str().as_bytes())?;
+            cvt(unsafe { libc::mkfifo(c_path.as_ptr(), libc::S_IRUSR | libc::S_IWUSR) })?;
+            Ok(Self { path, owned: true })
+        })
     }
 }
 
@@ -280,10 +288,8 @@ impl Client {
         //
         // If that turns out to not be the case we'll get an error anyway!
         let byte = data.map(|d| d.byte).unwrap_or(b'+');
-        match (&self.write).write(&[byte])? {
-            1 => Ok(()),
-            _ => Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-        }
+        // Unlike `write`, it retries if a signal interrupts it.
+        (&self.write).write_all(&[byte])
     }
 
     /// Makes the children `cmd` spawns able to reach this jobserver, and
@@ -398,7 +404,38 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     n.try_into().map_err(|_| io::Error::last_os_error())
 }
 
+<<<<<<< HEAD
 #[cfg(not(target_os = "linux"))]
+=======
+/// Like `read`, but never blocks, even without `O_NONBLOCK`.
+#[cfg(target_os = "dragonfly")]
+fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
+    const O_FNONBLOCKING: c_int = 0x80000;
+    extern "C" {
+        fn extpread(
+            fd: c_int,
+            buf: *mut libc::c_void,
+            nbytes: libc::size_t,
+            flags: c_int,
+            offset: libc::off_t,
+        ) -> libc::ssize_t;
+    }
+
+    // The offset is -1, since a pipe has none.
+    let n = unsafe {
+        extpread(
+            file.as_raw_fd(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            O_FNONBLOCKING,
+            -1,
+        )
+    };
+    n.try_into().map_err(|_| io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "dragonfly")))]
+>>>>>>> claude/macos-cancel-read
 fn read_nowait(_: &File, _: &mut [u8]) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }

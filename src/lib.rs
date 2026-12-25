@@ -296,7 +296,8 @@ impl JobserverConfig {
     /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. On by default.
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
-    /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
+    /// `posix_spawn`, and [`Client::try_acquire`] may be unsupported in the
+    /// child. This does nothing for a jobserver that isn't a fifo.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -383,7 +384,8 @@ impl Client {
     /// Returns an error if any I/O error happens when attempting to create the
     /// jobserver client. On unix it creates a fifo in [`env::temp_dir`], or in
     /// `/tmp` if that path is relative or has characters that are special in
-    /// `MAKEFLAGS`.
+    /// `MAKEFLAGS`. The last `Client` removes it when it is dropped, so it
+    /// stays there if the process exits before that.
     pub fn new(limit: usize) -> io::Result<Self> {
         imp::Client::new(limit).map(Self::new_inner)
     }
@@ -498,6 +500,10 @@ impl Client {
     /// on them, but other processes share them, and this breaks make < 4.4. On
     /// Linux, this only happens if `/dev/fd` can't be opened, and the kernel is
     /// older than 6.4 or the pipe is a fifo, like the one of [`Client::new`].
+<<<<<<< HEAD
+=======
+    /// It never happens on DragonFly BSD.
+>>>>>>> claude/macos-cancel-read
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         let data = self.0.try_acquire()?;
         Ok(data.map(|data| Acquired::new(self, data)))
@@ -633,9 +639,61 @@ impl std::os::unix::prelude::AsRawFd for Client {
     }
 }
 
+/// Calls `create` with random names until it gets one that isn't taken, but
+/// doesn't try for too long.
 #[cfg(any(unix, windows))]
-fn random_u128() -> io::Result<u128> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes)?;
-    Ok(u128::from_ne_bytes(bytes))
+fn create_with_random_name<T>(
+    prefix: &str,
+    mut create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::fmt::Write;
+
+    // 32B for the max size of u128
+    let mut name = String::with_capacity(prefix.len() + 32);
+
+    for _ in 0..100 {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+
+        name.clear();
+        write!(name, "{prefix}{:x}", u128::from_ne_bytes(bytes)).unwrap();
+
+        match create(&name) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            res => return res,
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to find a unique name for the jobserver",
+    ))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_if_the_name_is_taken() {
+        let mut names = Vec::new();
+        let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
+
+        create_with_random_name("prefix_", |name| {
+            names.push(name.to_owned());
+            if names.len() < 3 {
+                Err(taken())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        assert!(names.iter().all(|name| name.starts_with("prefix_")));
+        names.dedup();
+        assert_eq!(names.len(), 3);
+
+        let err = create_with_random_name("", |_| Err::<(), _>(taken())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
 }
