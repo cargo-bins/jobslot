@@ -231,7 +231,7 @@ impl Client {
 
     pub fn acquire(&self) -> io::Result<Acquired> {
         loop {
-            match self.acquire_allow_interrupts() {
+            match Self::acquire_allow_interrupts(&self.read) {
                 Ok(Some(token)) => return Ok(token),
                 // Somebody else set `O_NONBLOCK`.
                 Ok(None) => {
@@ -245,8 +245,8 @@ impl Client {
 
     /// Like `acquire`, but fails if a signal interrupts it, and returns `None`
     /// if somebody else set `O_NONBLOCK` and there is no token.
-    fn acquire_allow_interrupts(&self) -> io::Result<Option<Acquired>> {
-        read_token(|buf| (&self.read).read(buf))
+    fn acquire_allow_interrupts(mut read: &File) -> io::Result<Option<Acquired>> {
+        read_token(|buf| read.read(buf))
     }
 
     /// Fails with `Unsupported` if it would block. This has no message, since
