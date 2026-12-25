@@ -12,10 +12,6 @@ use crate::imp::{Acquired, Client, Recheck};
 /// The futures that wait for a token.
 ///
 /// While there are any, a thread waits for the jobserver for them.
-///
-/// On Windows, `RegisterWaitForSingleObject` would do without a thread, but its
-/// docs don't say what happens to the token if a wait is cancelled just when it
-/// took one. On Wine, the token is lost.
 #[derive(Debug)]
 pub struct Waiters {
     client: Arc<Client>,

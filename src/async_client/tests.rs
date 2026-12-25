@@ -1,6 +1,8 @@
 use std::future::Future;
-use std::sync::{mpsc, Arc};
-use std::task::{Context, Waker};
+use std::io;
+use std::pin::Pin;
+use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -137,9 +139,40 @@ fn check_dropping_a_waiter(client: Client) {
     releaser.join().unwrap();
 }
 
+/// Waking can run any code.
+#[tokio::test]
+async fn future_can_be_dropped_when_it_is_woken() {
+    type Acquire = Pin<Box<dyn Future<Output = io::Result<Acquired>> + Send>>;
+    struct DropOnWake(Mutex<Option<Acquire>>);
+    impl Wake for DropOnWake {
+        fn wake(self: Arc<Self>) {
+            let acquire = self.0.lock().unwrap().take();
+            drop(acquire);
+        }
+    }
+
+    for client in clients(1) {
+        let token = client.acquire().unwrap();
+
+        let on_wake = Arc::new(DropOnWake(Mutex::new(None)));
+        let waker = Waker::from(on_wake.clone());
+        let mut acquire: Acquire = Box::pin(async_client(&client).acquire_owned());
+        let poll = acquire.as_mut().poll(&mut Context::from_waker(&waker));
+        assert!(poll.is_pending());
+        *on_wake.0.lock().unwrap() = Some(acquire);
+        drop(token);
+
+        let start = Instant::now();
+        while on_wake.0.lock().unwrap().is_some() || client.available().unwrap() != 1 {
+            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", client);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+}
+
 /// Even if nobody releases a token anymore. The thread has a clone of the
 /// client.
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[tokio::test]
 async fn thread_ends_without_waiters() {
     for client in clients(0) {
@@ -175,7 +208,7 @@ async fn shared_pipe_stays_blocking() {
 
     assert_eq!(
         client.try_acquire().unwrap_err().kind(),
-        std::io::ErrorKind::Unsupported
+        io::ErrorKind::Unsupported
     );
     let _token = async_client.acquire().await.unwrap();
     assert!(!is_nonblocking());
