@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 use super::AsyncAcquireClient;
 use crate::{Acquired, Client};
 
-/// Jobservers whose waiters are woken by tokio, and by a thread on unix
+/// On unix, every way to wait: Linux can read from a shared pipe without
+/// blocking, but not from a shared fifo.
 fn clients(limit: usize) -> Vec<Client> {
     vec![
         Client::new(limit).unwrap(),
         #[cfg(unix)]
-        shared_pipe(limit),
+        shared(limit, false),
+        #[cfg(unix)]
+        shared(limit, true),
     ]
 }
 
-/// Like a pipe from make < 4.4 where it can't be opened again
 #[cfg(unix)]
-fn shared_pipe(limit: usize) -> Client {
-    Client::new_inner(crate::imp::Client::new_shared_pipe(limit).unwrap())
+fn shared(limit: usize, fifo: bool) -> Client {
+    Client::new_inner(crate::imp::Client::new_shared(limit, fifo).unwrap())
 }
 
 fn async_client(client: &Client) -> AsyncAcquireClient {
@@ -234,28 +236,30 @@ async fn thread_ends_without_waiters() {
 /// `O_NONBLOCK` would break make < 4.4 if it uses the same pipe.
 #[cfg(unix)]
 #[tokio::test]
-async fn shared_pipe_stays_blocking() {
+async fn shared_fds_stay_blocking() {
     use std::os::unix::io::AsRawFd;
 
-    let client = shared_pipe(1);
-    let async_client = async_client(&client);
-    let is_nonblocking = || {
-        let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
-        flags & libc::O_NONBLOCK != 0
-    };
+    for fifo in [false, true] {
+        let client = shared(1, fifo);
+        let async_client = async_client(&client);
+        let is_nonblocking = || {
+            let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
+            flags & libc::O_NONBLOCK != 0
+        };
 
-    assert_eq!(
-        client.try_acquire().unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
-    let _token = async_client.acquire().await.unwrap();
-    assert!(!is_nonblocking());
+        let _token = async_client.acquire().await.unwrap();
+        assert!(!is_nonblocking());
 
-    let waiter = async_client.acquire();
-    tokio::time::timeout(Duration::from_millis(10), waiter)
-        .await
-        .unwrap_err();
-    assert!(!is_nonblocking());
+        match client.try_acquire() {
+            Ok(acquired) => assert!(acquired.is_none()),
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::Unsupported),
+        }
+        let waiter = async_client.acquire();
+        tokio::time::timeout(Duration::from_millis(10), waiter)
+            .await
+            .unwrap_err();
+        assert!(!is_nonblocking());
+    }
 }
 
 #[tokio::test]

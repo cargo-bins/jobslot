@@ -114,9 +114,17 @@ impl Client {
         Self::open_fifo(fifo)
     }
 
+    /// Like fds from another process where opening them again fails
     #[cfg(all(test, feature = "tokio"))]
-    pub fn new_shared_pipe(limit: usize) -> io::Result<Self> {
-        let (read, mut write) = io::pipe()?;
+    pub fn new_shared(limit: usize, fifo: bool) -> io::Result<Self> {
+        let (read, mut write) = if fifo {
+            let fifo = Fifo::create()?;
+            let write = File::options().read(true).write(true).open(&fifo.path)?;
+            (File::open(&fifo.path)?, write)
+        } else {
+            let (read, write) = io::pipe()?;
+            (OwnedFd::from(read).into(), OwnedFd::from(write).into())
+        };
         write.write_all(&vec![b'+'; limit])?;
 
         let child_fds = ChildFds::Inherited {
@@ -124,8 +132,8 @@ impl Client {
             write: write.as_raw_fd(),
         };
         Ok(Self {
-            read: OwnedFd::from(read).into(),
-            write: OwnedFd::from(write).into(),
+            read,
+            write,
             nonblocking: false,
             child_fds,
             fifo: None,
@@ -230,20 +238,22 @@ impl Client {
     pub fn acquire(&self) -> io::Result<Acquired> {
         loop {
             // Ignore EAGAIN and keep trying if that happens
-            if let Some(token) = self.acquire_allow_interrupts()? {
+            if let Some(token) = self.read_token(|mut file, buf| file.read(buf))? {
                 return Ok(token);
             }
 
-            wait_until_readable(&self.read)?;
+            poll_readable(&self.read, -1)?;
         }
     }
 
-    /// Waiting for a token in a non-blocking manner, returning `None`
-    /// if we're interrupted with EINTR or EAGAIN.
-    fn acquire_allow_interrupts(&self) -> io::Result<Option<Acquired>> {
+    /// Returns `None` if `read` would block.
+    fn read_token(
+        &self,
+        read: impl Fn(&File, &mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<Option<Acquired>> {
         let mut buf = [0];
         loop {
-            match (&self.read).read(&mut buf) {
+            match read(&self.read, &mut buf) {
                 Ok(1) => break Ok(Some(Acquired { byte: buf[0] })),
                 Ok(_) => break Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
 
@@ -256,9 +266,12 @@ impl Client {
         }
     }
 
-    /// It may block unless `can_try_acquire`.
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        self.acquire_allow_interrupts()
+        if self.nonblocking {
+            self.read_token(|mut file, buf| file.read(buf))
+        } else {
+            self.read_token(read_nowait)
+        }
     }
 
     pub fn read_file(&self) -> &File {
@@ -328,10 +341,6 @@ impl Client {
         cvt(unsafe { libc::ioctl(self.read.as_raw_fd(), libc::FIONREAD, &raw mut len) })?;
         Ok(len.try_into().unwrap())
     }
-
-    pub fn can_try_acquire(&self) -> bool {
-        self.nonblocking
-    }
 }
 
 /// Where to create a fifo: `dir`, unless its path can't be passed in
@@ -376,25 +385,54 @@ fn is_pipe(file: &File) -> Option<bool> {
     Some(file.metadata().ok()?.file_type().is_fifo())
 }
 
-/// Blocks until reading from `file` returns something, which may also be an
-/// error.
-fn wait_until_readable(file: &File) -> io::Result<()> {
-    poll(&mut [poll_readable(file)])
+/// Like `read`, but never blocks, even without `O_NONBLOCK`.
+///
+/// It is unsupported before Linux 6.4, and for a fifo.
+#[cfg(target_os = "linux")]
+fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
+    let iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // The offset is -1, since a pipe has none. It takes two arguments.
+    let offset: libc::c_long = -1;
+    // `libc::preadv2` would need glibc 2.26.
+    let n = unsafe {
+        libc::syscall(
+            libc::SYS_preadv2,
+            file.as_raw_fd(),
+            &raw const iov,
+            1 as libc::c_ulong,
+            offset,
+            offset,
+            libc::RWF_NOWAIT,
+        )
+    };
+    n.try_into().map_err(|_| io::Error::last_os_error())
 }
 
-fn poll_readable(file: &impl AsRawFd) -> libc::pollfd {
-    libc::pollfd {
+#[cfg(not(target_os = "linux"))]
+fn read_nowait(_: &File, _: &mut [u8]) -> io::Result<usize> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "`try_acquire` needs `O_NONBLOCK` on the jobserver's anonymous pipe, \
+         which other processes share, and this breaks make < 4.4",
+    ))
+}
+
+/// Waits until reading from `file` returns something, which may also be an
+/// error. Returns whether it does.
+///
+/// `timeout` is in ms, a negative one means forever.
+fn poll_readable(file: &File, timeout: c_int) -> io::Result<bool> {
+    let mut fd = libc::pollfd {
         fd: file.as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
-    }
-}
-
-/// Blocks until any of `fds` is ready.
-fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
+    };
     loop {
-        match cvt(unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) }) {
-            Ok(_) => break Ok(()),
+        match cvt(unsafe { libc::poll(&raw mut fd, 1, timeout) }) {
+            Ok(n) => break Ok(n != 0),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => break Err(err),
         }
@@ -431,16 +469,16 @@ mod tests {
         let var = format!("{},{}", read.as_raw_fd(), write.as_raw_fd());
         let read = File::from(OwnedFd::from(read));
         let inherited = unsafe { Client::open(var.as_bytes()) }.unwrap();
-        assert_eq!(is_nonblocking(&inherited.read), inherited.can_try_acquire());
+        assert_eq!(is_nonblocking(&inherited.read), inherited.nonblocking);
         assert!(!is_nonblocking(&read));
         #[cfg(target_os = "linux")]
-        assert!(inherited.can_try_acquire());
+        assert!(inherited.nonblocking);
 
         let created = Client::new(1).unwrap();
         let ChildFds::Fifo { read } = &created.child_fds else {
             panic!("{:?}", created);
         };
-        assert!(is_nonblocking(&created.read) && created.can_try_acquire());
+        assert!(is_nonblocking(&created.read) && created.nonblocking);
         assert!(!is_nonblocking(read) && !is_nonblocking(&created.write));
     }
 }
