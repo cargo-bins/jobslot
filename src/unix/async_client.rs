@@ -61,7 +61,8 @@ impl AsyncClient {
     /// If another process takes the token first, reading blocks until there is
     /// another one, so a thread has to do it.
     ///
-    /// Returns `None` if the read ends without a token.
+    /// Returns `None` if somebody else set `O_NONBLOCK` and the token is gone.
+    /// Dropping the future cancels the read.
     async fn read_in_thread(&self, turn: OwnedMutexGuard<()>) -> io::Result<Option<Acquired>> {
         let client = self.client.clone();
         let read = Arc::new(CancellableRead::new(self.read.get_ref())?);
@@ -72,15 +73,24 @@ impl AsyncClient {
             .name("jobslot-acquire".into())
             .spawn(move || {
                 let _turn = turn;
-                let result = match read.acquire() {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(None),
-                    result => result,
-                };
-                // If the future is gone, this drops the token, so releases it.
-                let _ = tx.send(result.map(|data| Some(Acquired::new(&client, data?))));
+                while !tx.is_closed() {
+                    // From here on, dropping the token releases it.
+                    let result = read
+                        .acquire()
+                        .map(|data| Some(Acquired::new(&client, data?)));
+
+                    match result {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                        result => {
+                            let _ = tx.send(result);
+                            return;
+                        }
+                    }
+                }
             })?;
 
-        rx.await.expect("the thread always sends a result")
+        rx.await
+            .expect("the thread only stops early if this is dropped")
     }
 
     /// Waits until `f` returns `Some`.
