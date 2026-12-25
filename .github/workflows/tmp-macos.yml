@@ -13,3 +13,7 @@ jobs:
           persist-credentials: false
       - run: sw_vers; uname -a
       - run: cc -O1 -Wall -o t tmp-dup2.c && ./t
+      - run: rustup toolchain add stable --no-self-update && rustup default stable
+      - run: cargo test --all-features
+      - run: cargo test -q --release --all-features --lib --no-run
+      - run: for i in $(seq 40); do cargo test -q --release --all-features --lib || exit 1; done; echo RESULT 4 rust ok

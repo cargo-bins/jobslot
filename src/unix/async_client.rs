@@ -1,102 +1,162 @@
 use std::{
     fs::File,
-    io::{self, PipeReader},
+    io,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    sync::Arc,
     thread,
 };
 
 use tokio::{
     io::{unix::AsyncFd, Interest},
-    sync::{oneshot, Mutex},
+    sync::{oneshot, Mutex, OwnedMutexGuard},
 };
 
-use super::{poll, poll_readable};
-use crate::{Acquired, Client};
+use super::poll_readable;
+use crate::{imp, Acquired, Client};
 
 #[derive(Debug)]
 pub struct AsyncClient {
     pub client: Client,
-    wait: Wait,
-}
-
-#[derive(Debug)]
-enum Wait {
     /// The fd is a duplicate of the client's, since an fd can be registered
     /// only once.
-    Readable(AsyncFd<File>),
-    /// Reading can block, so a thread has to do it. Locked while there is one:
-    /// more would only compete for the same tokens.
-    Thread(Mutex<()>),
+    read: AsyncFd<File>,
+    /// Held by the thread of `acquire_in_thread`: more threads would only
+    /// compete for the same tokens.
+    turn: Arc<Mutex<()>>,
 }
 
 impl AsyncClient {
     pub fn new(client: Client) -> io::Result<Self> {
-        let wait = if client.0.can_try_acquire() {
-            let read = client.0.read_file().try_clone()?;
-            // SAFETY: `AsyncFd` owns the `File`, and nothing replaces it.
-            let read = unsafe { AsyncFd::register_with_interest(read, Interest::READABLE) }?;
-            Wait::Readable(read)
-        } else {
-            Wait::Thread(Mutex::default())
-        };
+        let read = client.0.read_file().try_clone()?;
+        // SAFETY: `AsyncFd` owns the `File`, and nothing replaces it.
+        let read = unsafe { AsyncFd::register_with_interest(read, Interest::READABLE) }?;
 
-        Ok(Self { client, wait })
+        Ok(Self {
+            client,
+            read,
+            turn: Arc::default(),
+        })
     }
 
     pub async fn acquire(&self) -> io::Result<Acquired> {
-        let read = match &self.wait {
-            Wait::Readable(read) => read,
-            Wait::Thread(turn) => {
-                let _turn = turn.lock().await;
-                return acquire_in_thread(self.client.clone()).await;
+        match self.client.try_acquire().transpose() {
+            None => self.wait_until_ready(|| self.client.try_acquire()).await,
+            Some(Err(err)) if err.kind() == io::ErrorKind::Unsupported => {
+                self.acquire_in_thread().await
             }
-        };
-
-        if let Some(acquired) = self.client.try_acquire()? {
-            return Ok(acquired);
+            Some(result) => result,
         }
+    }
 
+    async fn acquire_in_thread(&self) -> io::Result<Acquired> {
+        let is_readable = || poll_readable(self.read.get_ref(), 0);
         loop {
-            let mut ready_guard = read.readable().await?;
+            self.wait_until_ready(|| Ok(is_readable()?.then_some(())))
+                .await?;
 
-            if let Some(acquired) = self.client.try_acquire()? {
-                return Ok(acquired);
+            let turn = self.turn.clone().lock_owned().await;
+            // The previous thread may have taken the token.
+            if is_readable()? {
+                if let Some(acquired) = self.read_in_thread(turn).await? {
+                    return Ok(acquired);
+                }
             }
-            ready_guard.clear_ready();
+        }
+    }
+
+    /// If another process takes the token first, reading blocks until there is
+    /// another one, so a thread has to do it.
+    async fn read_in_thread(&self, turn: OwnedMutexGuard<()>) -> io::Result<Option<Acquired>> {
+        let client = self.client.clone();
+        let read = Arc::new(self.read.get_ref().try_clone()?);
+        let _end_read = EndReadOnDrop(read.clone());
+
+        let (tx, rx) = oneshot::channel();
+        thread::Builder::new()
+            .name("jobslot-acquire".into())
+            .spawn(move || {
+                let _turn = turn;
+                let token = imp::Client::read_token(&read);
+                let acquired = token.map(|token| Some(Acquired::new(&client, token?)));
+                // If the future is gone, this drops the token, so releases it.
+                let _ = tx.send(acquired);
+            })?;
+
+        rx.await.expect("the thread always sends")
+    }
+
+    /// Waits until `f` returns `Some`.
+    async fn wait_until_ready<T>(&self, f: impl Fn() -> io::Result<Option<T>>) -> io::Result<T> {
+        self.read
+            .async_io(Interest::READABLE, |_| {
+                f()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
+            })
+            .await
+    }
+}
+
+/// Ends a blocked read of this fd, which must be a duplicate that nothing else
+/// uses.
+///
+/// Replacing the fd of an anonymous pipe ends reads of it on macOS >= 10.15:
+/// they return 0, or a token if they got one. A read that starts later gets EOF
+/// from `/dev/null`.
+///
+/// For a fifo, and for a pipe on older versions, `dup2` would wait for the read
+/// instead. aarch64 has no older versions. Elsewhere, the read ends once there
+/// is a token.
+struct EndReadOnDrop(Arc<File>);
+
+const CAN_END_READ: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
+impl Drop for EndReadOnDrop {
+    fn drop(&mut self) {
+        // Unlike a fifo, a pipe isn't on a device.
+        if !CAN_END_READ || !self.0.metadata().is_ok_and(|metadata| metadata.dev() == 0) {
+            return;
+        }
+        if let Ok(null) = File::open("/dev/null") {
+            // SAFETY: `self.0` keeps the fd open, and it stays a valid file.
+            unsafe { libc::dup2(null.as_raw_fd(), self.0.as_raw_fd()) };
         }
     }
 }
 
-async fn acquire_in_thread(client: Client) -> io::Result<Acquired> {
-    let (tx, rx) = oneshot::channel();
-    // If this future is dropped, that closes `_cancel`, which stops the thread.
-    let (cancelled, _cancel) = io::pipe()?;
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
 
-    thread::Builder::new()
-        .name("jobslot-acquire".into())
-        .spawn(move || {
-            if let Some(result) = acquire_unless(&client, &cancelled).transpose() {
-                // If the future is gone, this drops the token, so releases it.
-                let _ = tx.send(result);
+    use tokio::time::timeout;
+
+    use super::*;
+
+    /// As if another process took the token before the thread could
+    #[tokio::test]
+    async fn dropping_a_blocked_read() {
+        for fifo in [false, true] {
+            let client = imp::Client::new_shared(0, fifo).unwrap();
+            let async_client = AsyncClient::new(Client::new_inner(client)).unwrap();
+            let turn = || {
+                timeout(
+                    Duration::from_secs(10),
+                    async_client.turn.clone().lock_owned(),
+                )
+            };
+
+            let read = async_client.read_in_thread(turn().await.unwrap());
+            // This would hang if `drop` waited for the read.
+            timeout(Duration::from_millis(50), read).await.unwrap_err();
+
+            if CAN_END_READ && !fifo {
+                turn().await.expect("the read didn't end");
             }
-        })?;
 
-    rx.await.expect("the thread only stops early if cancelled")
-}
-
-/// Returns `None` if `cancelled` is closed first.
-///
-/// If another process takes the token just before this can, it doesn't notice
-/// `cancelled` until there is another token.
-fn acquire_unless(client: &Client, cancelled: &PipeReader) -> io::Result<Option<Acquired>> {
-    let mut fds = [
-        poll_readable(cancelled),
-        poll_readable(client.0.read_file()),
-    ];
-    poll(&mut fds)?;
-
-    if fds[0].revents != 0 {
-        Ok(None)
-    } else {
-        client.acquire().map(Some)
+            // The pipe still works, and the thread doesn't keep the token.
+            async_client.client.release_raw().unwrap();
+            let _token = timeout(Duration::from_secs(10), async_client.acquire())
+                .await
+                .expect("the token is lost")
+                .unwrap();
+        }
     }
 }

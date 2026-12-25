@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 use super::AsyncAcquireClient;
 use crate::{Acquired, Client};
 
-/// Jobservers whose waiters are woken by tokio, and by a thread on unix
+/// On unix, every way to wait: Linux can read from a shared pipe without
+/// blocking, but not from a shared fifo.
 fn clients(limit: usize) -> Vec<Client> {
     vec![
         Client::new(limit).unwrap(),
         #[cfg(unix)]
-        shared_pipe(limit),
+        shared(limit, false),
+        #[cfg(unix)]
+        shared(limit, true),
     ]
 }
 
-/// Like a pipe from make < 4.4 where it can't be opened again
 #[cfg(unix)]
-fn shared_pipe(limit: usize) -> Client {
-    Client::new_inner(crate::imp::Client::new_shared_pipe(limit).unwrap())
+fn shared(limit: usize, fifo: bool) -> Client {
+    Client::new_inner(crate::imp::Client::new_shared(limit, fifo).unwrap())
 }
 
 fn async_client(client: &Client) -> AsyncAcquireClient {
@@ -170,54 +172,87 @@ async fn future_can_be_dropped_when_it_is_woken() {
     }
 }
 
-/// Even if nobody releases a token anymore. The thread has a clone of the
-/// client.
+/// A future that nobody polls keeps at most the token it got.
 #[cfg(unix)]
 #[tokio::test]
-async fn thread_ends_without_waiters() {
+async fn unpolled_waiter_does_not_block_others() {
+    for client in clients(2) {
+        let async_client = async_client(&client);
+
+        let mut unpolled = std::pin::pin!(async_client.acquire());
+        let _ = unpolled
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+
+        tokio::time::timeout(Duration::from_secs(10), async_client.acquire())
+            .await
+            .expect("the other waiter blocks this one")
+            .map(drop)
+            .unwrap();
+    }
+}
+
+/// Else the thread pool would wait for a closed semaphore.
+#[cfg(windows)]
+#[tokio::test]
+async fn leaked_waiter_keeps_the_client() {
+    let client = Client::new(1).unwrap();
+    let _token = client.acquire().unwrap();
+    let async_client = async_client(&client);
+
+    let mut waiter = Box::pin(async_client.acquire());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(waiter.as_mut().poll(&mut cx).is_pending());
+    std::mem::forget(waiter);
+    drop(async_client);
+
+    // `client`, `_token` and the waiter
+    assert_eq!(Arc::strong_count(&client.0), 3);
+}
+
+/// So dropping a future is enough to cancel it.
+#[cfg(unix)]
+#[tokio::test]
+async fn waiting_starts_no_thread() {
     for client in clients(0) {
         let async_client = async_client(&client);
-        for _ in 0..100 {
-            let waiter = async_client.acquire();
-            tokio::time::timeout(Duration::from_millis(1), waiter)
-                .await
-                .unwrap_err();
-        }
-        drop(async_client);
+        let mut waiter = std::pin::pin!(async_client.acquire());
+        tokio::time::timeout(Duration::from_millis(10), waiter.as_mut())
+            .await
+            .unwrap_err();
 
-        let start = Instant::now();
-        while Arc::strong_count(&client.0) != 1 {
-            assert!(start.elapsed() < Duration::from_secs(10), "{:?}", client);
-            thread::yield_now();
-        }
+        // `client` and `async_client`, a thread would have a clone, too
+        assert_eq!(Arc::strong_count(&client.0), 2);
     }
 }
 
 /// `O_NONBLOCK` would break make < 4.4 if it uses the same pipe.
 #[cfg(unix)]
 #[tokio::test]
-async fn shared_pipe_stays_blocking() {
+async fn shared_fds_stay_blocking() {
     use std::os::unix::io::AsRawFd;
 
-    let client = shared_pipe(1);
-    let async_client = async_client(&client);
-    let is_nonblocking = || {
-        let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
-        flags & libc::O_NONBLOCK != 0
-    };
+    for fifo in [false, true] {
+        let client = shared(1, fifo);
+        let async_client = async_client(&client);
+        let is_nonblocking = || {
+            let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
+            flags & libc::O_NONBLOCK != 0
+        };
 
-    assert_eq!(
-        client.try_acquire().unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
-    let _token = async_client.acquire().await.unwrap();
-    assert!(!is_nonblocking());
+        let _token = async_client.acquire().await.unwrap();
+        assert!(!is_nonblocking());
 
-    let waiter = async_client.acquire();
-    tokio::time::timeout(Duration::from_millis(10), waiter)
-        .await
-        .unwrap_err();
-    assert!(!is_nonblocking());
+        match client.try_acquire() {
+            Ok(acquired) => assert!(acquired.is_none()),
+            Err(err) => assert_eq!(err.kind(), io::ErrorKind::Unsupported),
+        }
+        let waiter = async_client.acquire();
+        tokio::time::timeout(Duration::from_millis(10), waiter)
+            .await
+            .unwrap_err();
+        assert!(!is_nonblocking());
+    }
 }
 
 #[tokio::test]
@@ -227,30 +262,4 @@ async fn futures_are_send_and_sync() {
     let client = Client::new(1).unwrap();
     check(async_client(&client).acquire());
     check(async_client(&client).acquire_owned());
-}
-// Add to src/async_client/tests.rs, run under Wine with a timeout: hung in 4 of 16 runs on c933f9e, 0 of 16 with the patch
-#[tokio::test]
-async fn zz_forgotten_future() {
-    let client = Client::new(1).unwrap();
-    let token = client.acquire().unwrap();
-    let ac = async_client(&client);
-    let mut fut = Box::pin(ac.acquire());
-    assert!(fut.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    std::mem::forget(fut);
-    drop(token);
-    // drop(token) released it: the pool may already have it; use a second wait that stays pending
-    std::thread::sleep(Duration::from_millis(100));
-    let mut fut = Box::pin(ac.acquire());
-    let p = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-    println!("second pending: {}", p.is_pending());
-    std::mem::forget(fut);
-    drop(ac);
-    drop(client);
-    std::thread::sleep(Duration::from_millis(100));
-    // Unrelated jobservers, one of which reuses the handle value
-    let new: Vec<_> = (0..8).map(|_| Client::new(1).unwrap()).collect();
-    std::thread::sleep(Duration::from_millis(300));
-    let avail: Vec<_> = new.iter().map(|c| c.available().unwrap()).collect();
-    println!("available: {avail:?}");
-    assert!(avail.iter().all(|&a| a == 1));
 }

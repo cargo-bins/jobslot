@@ -137,33 +137,3 @@ unsafe extern "system" fn on_acquired(
         waker.wake();
     }
 }
-
-#[cfg(test)]
-mod tmp_tests {
-    use super::*;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn release_then_cancel() {
-        let client = Client::new(1).unwrap();
-        let mut got = 0u64;
-        for i in 0..400_000u64 {
-            let token = client.acquire().unwrap();
-            let wait = Wait::new(&client).unwrap();
-            for _ in 0..(i % 7) * 100 {
-                std::hint::spin_loop();
-            }
-            drop(token);
-            for _ in 0..(i % 11) * 30 {
-                std::hint::spin_loop();
-            }
-            got += lock(&wait.state).acquired.is_some() as u64;
-            drop(wait);
-            let start = Instant::now();
-            while client.available().unwrap() != 1 {
-                assert!(start.elapsed() < Duration::from_secs(5), "LOST at {i}");
-            }
-        }
-        eprintln!("RESULT callback ran before the drop: {got}, none lost");
-    }
-}
