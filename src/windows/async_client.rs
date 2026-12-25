@@ -140,8 +140,10 @@ unsafe extern "system" fn on_acquired(
     _result: u32,
 ) {
     let waker = {
-        // SAFETY: It is from `Arc::into_raw`, and this runs at most once. If
-        // the future is gone, this is the last reference and releases the token.
+        // SAFETY: It is from `Arc::into_raw`, and only used once: this runs once
+        // per `SetThreadpoolWait`, which is only called once, and never if the
+        // wait is cancelled. If the future is gone, this is the last reference
+        // and releases the token.
         let state = unsafe { Arc::from_raw(state.cast_const().cast::<Mutex<State>>()) };
         let mut state = lock(&state);
         state.has_run = true;
