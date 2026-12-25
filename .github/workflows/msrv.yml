@@ -13,7 +13,8 @@ permissions: {}
 
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-  MSRV: 1.85
+  # Quoted, or it is the number 1.1
+  MSRV: "1.100"
 
 jobs:
   test:
@@ -26,7 +27,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
@@ -37,13 +38,13 @@ jobs:
         run: |
           ./avoid-dev-deps.sh
           cargo +nightly -Zminimal-versions update
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --all-features
 
   msrv-wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -56,5 +57,5 @@ jobs:
         run: |
           ./avoid-dev-deps.sh
           cargo +nightly -Zminimal-versions update
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --target wasm32-wasip1
