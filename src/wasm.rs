@@ -51,17 +51,8 @@ impl Client {
         Ok(Acquired(()))
     }
 
-    /// Only pipes have flags to change.
-    pub fn start_try_acquire(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn stop_try_acquire(&self) -> io::Result<()> {
-        Ok(())
-    }
-
-    pub fn shares_flags(&self) -> bool {
-        false
+    pub fn can_try_acquire(&self) -> bool {
+        true
     }
 
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {

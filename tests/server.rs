@@ -9,14 +9,7 @@ use std::thread;
 
 #[cfg(any(feature = "tokio", not(unix)))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, IntoTryAcquireClientError, JobserverConfig, TryAcquireClient};
-
-fn get_try_acquire_client(client: Client) -> TryAcquireClient {
-    match client.into_try_acquire_client() {
-        Ok(client) | Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
-        Err(err) => panic!("{}", err),
-    }
-}
+use jobslot::{Client, JobserverConfig};
 
 #[cfg(unix)]
 #[test]
@@ -88,7 +81,7 @@ async fn server_smoke() {
     drop(c.acquire().unwrap());
     drop(c.acquire().unwrap());
 
-    let client = get_try_acquire_client(c);
+    let client = c.into_try_acquire_client().unwrap();
     drop(client.try_acquire().unwrap().unwrap());
     drop(client.try_acquire().unwrap().unwrap());
 
@@ -111,7 +104,7 @@ async fn server_multiple() {
     let b = c.acquire().unwrap();
     drop((a, b));
 
-    let client = get_try_acquire_client(c);
+    let client = c.into_try_acquire_client().unwrap();
     let a = client.try_acquire().unwrap().unwrap();
     let b = client.try_acquire().unwrap().unwrap();
     drop((a, b));
@@ -279,7 +272,7 @@ fn zero_client() {
         }
     });
 
-    let client = get_try_acquire_client(client);
+    let client = client.into_try_acquire_client().unwrap();
 
     for _ in 0..1000 {
         assert!(client.try_acquire().unwrap().is_none());

@@ -16,13 +16,11 @@
 //! Starting from GNU `make` version 4.4, named pipe becomes the default way
 //! in communication on Unix, which is supported by this crate.
 //!
-//! However, [`Client::new`] still creates an anonymous pipe passed by fds to
-//! keep backwards compatibility with existing programs, e.g. make < 4.4.
-//! On unixes other than Linux it is a fifo in [`env::temp_dir`] that is removed
-//! as soon as it is open, since a pipe can't be opened again there to get file
-//! descriptors that don't share `O_NONBLOCK` with children.
+//! [`Client::new`] and [`Client::new_with_fifo`] both create one, in
+//! [`env::temp_dir`]. However, [`Client::new`] removes it at once and passes it
+//! by fds to keep backwards compatibility with existing programs, e.g.
+//! make < 4.4.
 //!
-//! To create a new fifo on unix, use [`Client::new_with_fifo`].
 //! [`Client::configure`] passes a fifo by its path, unless
 //! [`JobserverConfig::fifo_as_fds`] is set.
 //!
@@ -127,7 +125,7 @@
 // the `docsrs` configuration attribute is defined
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-use std::{env, error::Error as StdError, ffi, fmt, io, mem::DropGuard, ops, process, sync::Arc};
+use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
 
 cfg_select! {
     unix => {
@@ -304,12 +302,6 @@ impl JobserverConfig {
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
     /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
-    ///
-    /// The child then shares the open fifo with this process, including
-    /// `O_NONBLOCK`. [`Client::into_try_acquire_client`] doesn't refuse a
-    /// fifo client, so don't hold a [`TryAcquireClient`] or an
-    /// `AsyncAcquireClient` while children that may run make < 4.4 are running:
-    /// it breaks if it gets nonblocking fds.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -394,16 +386,15 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error if any I/O error happens when attempting to create the
-    /// jobserver client.
+    /// jobserver client. On unix it creates a fifo in [`env::temp_dir`], or in
+    /// `/tmp` if that path is relative or has characters that are special in
+    /// `MAKEFLAGS`.
     pub fn new(limit: usize) -> io::Result<Self> {
         imp::Client::new(limit).map(Self::new_inner)
     }
 
-    /// Same as [`Client::new`] except that it will create a named fifo on
-    /// unix, which [`Client::configure`] passes by its path instead of fds.
-    ///
-    /// The fifo is created in [`env::temp_dir`], or in `/tmp` if that path is
-    /// relative or has characters that are special in `MAKEFLAGS`.
+    /// Same as [`Client::new`] except that, on unix, [`Client::configure`]
+    /// passes the fifo by its path instead of fds.
     pub fn new_with_fifo(limit: usize) -> io::Result<Self> {
         #[cfg(unix)]
         {
@@ -536,8 +527,8 @@ impl Client {
     ///
     /// ## Platform-specific behavior
     ///
-    /// On Unix, for a pipe this client created (with [`Client::new`], or a
-    /// fifo passed as fds), this also lets the two file descriptors be
+    /// On Unix, for fds this client opened (with [`Client::new`], or a fifo
+    /// passed as fds), this also lets the two file descriptors be
     /// inherited by the child, and `cmd` keeps them open for as long as it
     /// lives, even after every `Client` is dropped. That needs a `pre_exec`
     /// hook, so `Command` can't use `posix_spawn`.
@@ -558,6 +549,7 @@ impl Client {
             return;
         }
         let value = self.0.configure(cmd, config.fifo_as_fds);
+        // Children would inherit ours, and prefer it over `MAKEFLAGS`.
         if !config.cargo {
             cmd.env_remove("CARGO_MAKEFLAGS");
         }
@@ -588,37 +580,17 @@ impl Client {
 
     /// Get [`TryAcquireClient`], which supports non-blocking acquire.
     ///
-    /// Once this function is called, on unix, `O_NONBLOCK` will be set on the
-    /// jobserver until the last instance of [`TryAcquireClient`] is dropped.
-    ///
     /// # Errors
     ///
-    /// It returns [`IntoTryAcquireClientError::IncompatibleWithOlderMake`] on
-    /// unix, if other processes that use the jobserver would see `O_NONBLOCK`,
-    /// too. That is the case for an anonymous pipe from another process, except
-    /// on Linux, where this crate can open it again to get file descriptors of
-    /// its own. [`Client::new`] falls back to such a pipe if it can't create a
-    /// fifo or if `limit` is beyond a fifo's capacity.
-    ///
-    /// A fifo client isn't refused, but a fifo passed to children as fds
-    /// ([`JobserverConfig::fifo_as_fds`]) shares `O_NONBLOCK` with them, which
-    /// breaks make < 4.4.
+    /// It returns [`IntoTryAcquireClientError::IncompatibleWithOlderMake`] for
+    /// an anonymous pipe from another process, except on Linux, where this
+    /// crate can open it again to get file descriptors of its own.
     pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
-        let shares_flags = self.0.shares_flags();
-        let client = self.set_nonblocking()?;
-
-        if shares_flags {
-            Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client))
+        if self.0.can_try_acquire() {
+            Ok(TryAcquireClient(self))
         } else {
-            Ok(client)
+            Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(self))
         }
-    }
-
-    fn set_nonblocking(self) -> io::Result<TryAcquireClient> {
-        self.0.start_try_acquire()?;
-        Ok(TryAcquireClient(DropGuard::new(self, |client| {
-            let _ = client.0.stop_try_acquire();
-        })))
     }
 }
 
@@ -666,51 +638,26 @@ impl Drop for Acquired {
 pub enum IntoTryAcquireClientError {
     /// [`TryAcquireClient::try_acquire`] requires setting `O_NONBLOCK`, and
     /// other processes share the file descriptors of this jobserver's anonymous
-    /// pipe, so it affects them, too, which will break make < `4.4`.
-    ///
-    /// If you know that no make < `4.4` uses the jobserver while the
-    /// [`TryAcquireClient`] exists, then you can simply take it out of this
-    /// error and continue. If several clients share the pipe, the one that made
-    /// it nonblocking makes it blocking again when it is done. After that,
-    /// `try_acquire` can block on the others.
+    /// pipe, so it would affect them, too, which breaks make < `4.4`.
     ///
     /// This only happens on unix.
-    IncompatibleWithOlderMake(TryAcquireClient),
-
-    /// Setting `O_NONBLOCK` failed.
-    IoError(io::Error),
+    IncompatibleWithOlderMake(Client),
 }
 
 impl fmt::Display for IntoTryAcquireClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IncompatibleWithOlderMake(_) => f.write_str(
-                "`TryAcquireClient` sets `O_NONBLOCK` on the jobserver's anonymous pipe, \
-                 which other processes share, and this breaks make < 4.4",
-            ),
-            Self::IoError(io_error) => write!(f, "io error: {}", io_error),
-        }
+        f.write_str(
+            "`TryAcquireClient` needs `O_NONBLOCK` on the jobserver's anonymous pipe, \
+             which other processes share, and this breaks make < 4.4",
+        )
     }
 }
 
-impl From<io::Error> for IntoTryAcquireClientError {
-    fn from(io_error: io::Error) -> Self {
-        Self::IoError(io_error)
-    }
-}
-
-impl StdError for IntoTryAcquireClientError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            Self::IoError(io_error) => Some(io_error),
-            Self::IncompatibleWithOlderMake(_) => None,
-        }
-    }
-}
+impl StdError for IntoTryAcquireClientError {}
 
 /// Extension of [`Client`] that supports non-blocking acquire.
 #[derive(Debug)]
-pub struct TryAcquireClient(DropGuard<Client, fn(Client)>);
+pub struct TryAcquireClient(Client);
 
 impl ops::Deref for TryAcquireClient {
     type Target = Client;
@@ -734,12 +681,9 @@ impl TryAcquireClient {
         Ok(self.0 .0.try_acquire()?.is_some())
     }
 
-    /// Get back to [`Client`], return `Err` if restoring the flags of the
-    /// jobserver's file descriptors fails.
-    pub fn into_inner(self) -> io::Result<Client> {
-        let client = DropGuard::dismiss(self.0);
-        client.0.stop_try_acquire()?;
-        Ok(client)
+    /// Get back to [`Client`].
+    pub fn into_inner(self) -> Client {
+        self.0
     }
 }
 

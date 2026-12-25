@@ -7,14 +7,19 @@ use std::time::{Duration, Instant};
 use super::AsyncAcquireClient;
 use crate::{Acquired, Client};
 
-/// A jobserver of every kind that waits differently
+/// Jobservers whose waiters are woken by tokio, and by a thread on unix
 fn clients(limit: usize) -> Vec<Client> {
     vec![
         Client::new(limit).unwrap(),
-        Client::new_with_fifo(limit).unwrap(),
         #[cfg(unix)]
-        Client::new_inner(crate::imp::Client::new_shared_pipe(limit).unwrap()),
+        shared_pipe(limit),
     ]
+}
+
+/// Like a pipe from make < 4.4 where it can't be opened again
+#[cfg(unix)]
+fn shared_pipe(limit: usize) -> Client {
+    Client::new_inner(crate::imp::Client::new_shared_pipe(limit).unwrap())
 }
 
 fn async_client(client: &Client) -> AsyncAcquireClient {
@@ -161,7 +166,7 @@ async fn thread_ends_without_waiters() {
 async fn shared_pipe_stays_blocking() {
     use std::os::unix::io::AsRawFd;
 
-    let client = Client::new_inner(crate::imp::Client::new_shared_pipe(1).unwrap());
+    let client = shared_pipe(1);
     let async_client = async_client(&client);
     let is_nonblocking = || {
         let flags = unsafe { libc::fcntl(client.0.read_file().as_raw_fd(), libc::F_GETFL) };
