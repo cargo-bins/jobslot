@@ -38,7 +38,7 @@
 //!    [`Command`]
 //!  - `AsyncAcquireClient` waits for a token without blocking the thread
 //!  - [`TryAcquireClient`] and `AsyncAcquireClient` replace the helper thread,
-//!    which needs a signal handler on unix
+//!    and never need a signal handler
 //!
 //! ## Examples
 //!
@@ -597,7 +597,8 @@ impl Client {
     /// unix, if other processes that use the jobserver would see `O_NONBLOCK`,
     /// too. That is the case for an anonymous pipe from another process, except
     /// on Linux, where this crate can open it again to get file descriptors of
-    /// its own.
+    /// its own. [`Client::new`] falls back to such a pipe if it can't create a
+    /// fifo or if `limit` is beyond a fifo's capacity.
     ///
     /// A fifo client isn't refused, but a fifo passed to children as fds
     /// ([`JobserverConfig::fifo_as_fds`]) shares `O_NONBLOCK` with them, which

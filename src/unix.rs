@@ -102,11 +102,8 @@ impl Client {
     fn new_unlinked_fifo(limit: usize) -> io::Result<Self> {
         let fifo = Fifo::create()?;
 
-        // Opening only one end would block without this.
-        let write = open_file_rw(&fifo.path)?;
-        let files = (write.try_clone()?, write);
-
-        let (read, write) = open_both_ends(&fifo.path, &fifo.path)?;
+        let files = open_fifo(&fifo.path)?;
+        let (read, write) = open_fifo(&fifo.path)?;
         let passing = Passing::Pipe {
             read: read.into(),
             write: write.into(),
@@ -123,10 +120,9 @@ impl Client {
     pub fn new_fifo(limit: usize) -> io::Result<Self> {
         let fifo = Fifo::create()?;
 
-        let write = open_file_rw(&fifo.path)?;
-        let read = write.try_clone()?;
+        let files = open_fifo(&fifo.path)?;
 
-        Self::with_limit(limit, (read, write), Passing::Fifo(fifo), false)
+        Self::with_limit(limit, files, Passing::Fifo(fifo), false)
     }
 
     fn with_limit(
@@ -182,15 +178,15 @@ impl Client {
 
     /// `--jobserver-auth=fifo:PATH`
     fn from_fifo(path: &Path) -> Option<Self> {
-        let read = open_file_rw(path).ok()?;
+        let (read, write) = open_fifo(path).ok()?;
 
         if !is_pipe(&read)? {
             return None;
         }
 
         Some(Self {
-            write: read.try_clone().ok()?,
             read,
+            write,
             passing: Passing::Fifo(Fifo {
                 path: path.into(),
                 owned: false,
@@ -282,7 +278,9 @@ impl Client {
     /// Returns `None` if `recheck` was signaled or another process took the
     /// token first.
     ///
-    /// Without `O_NONBLOCK`, it blocks until the next token in the latter case.
+    /// Without `O_NONBLOCK`, it blocks until the next token in the latter case,
+    /// whether `recheck` is signaled or not. So the thread of `Waiters` can
+    /// outlive all waiters until there is a token, which it releases again.
     #[cfg(feature = "tokio")]
     pub fn acquire_or_recheck(&self, recheck: &Recheck) -> io::Result<Option<Acquired>> {
         let mut fds = [poll_readable(&recheck.wait), poll_readable(&self.read)];
@@ -473,6 +471,14 @@ fn reopen(_read: BorrowedFd<'_>, _write: BorrowedFd<'_>) -> io::Result<(File, Fi
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// This doesn't return a single `O_RDWR` fd: on macOS, NetBSD and OpenBSD,
+/// `FIONREAD` on it is always 0.
+fn open_fifo(path: &Path) -> io::Result<(File, File)> {
+    // Without this, opening one end blocks until somebody opens the other one.
+    let _both = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    open_both_ends(path, path)
+}
+
 fn open_both_ends(read: &Path, write: &Path) -> io::Result<(File, File)> {
     Ok((
         File::open(read)?,
@@ -533,10 +539,6 @@ fn poll(fds: &mut [libc::pollfd]) -> io::Result<()> {
             Err(err) => break Err(err),
         }
     }
-}
-
-fn open_file_rw(file: &Path) -> io::Result<File> {
-    fs::OpenOptions::new().read(true).write(true).open(file)
 }
 
 #[cfg(test)]

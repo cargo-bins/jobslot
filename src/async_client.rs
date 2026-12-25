@@ -105,6 +105,7 @@ impl AsyncAcquireClient {
                 }
             }
             Wait::Thread(waiters) => {
+                // On unix this could block, since the pipe isn't nonblocking.
                 #[cfg(windows)]
                 if let Some(data) = self.client.0.try_acquire()? {
                     return Ok(Acquired::new(&self.client, data));

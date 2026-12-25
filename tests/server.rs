@@ -127,12 +127,14 @@ async fn server_multiple() {
 
 #[test]
 fn server_available() {
-    let c = Client::new(10).unwrap();
-    assert_eq!(c.available().unwrap(), 10);
-    let a = c.acquire().unwrap();
-    assert_eq!(c.available().unwrap(), 9);
-    drop(a);
-    assert_eq!(c.available().unwrap(), 10);
+    for c in [Client::new(10), Client::new_with_fifo(10)] {
+        let c = c.unwrap();
+        assert_eq!(c.available().unwrap(), 10);
+        let a = c.acquire().unwrap();
+        assert_eq!(c.available().unwrap(), 9);
+        drop(a);
+        assert_eq!(c.available().unwrap(), 10);
+    }
 }
 
 #[test]

@@ -15,7 +15,7 @@ An implementation of the GNU make jobserver for Rust
    and how to pass a named pipe
  - Works with `tokio::process::Command` or any other type that implements `jobslot::Command`
  - `AsyncAcquireClient` waits for a token without blocking the thread
- - `TryAcquireClient` and `AsyncAcquireClient` replace the helper thread, which needs a signal handler on unix
+ - `TryAcquireClient` and `AsyncAcquireClient` replace the helper thread, and never need a signal handler
 
 ## Usage
 
