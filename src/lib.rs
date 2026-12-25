@@ -659,8 +659,9 @@ pub enum IntoTryAcquireClientError {
     ///
     /// If you know that no make < `4.4` uses the jobserver while the
     /// [`TryAcquireClient`] exists, then you can simply take it out of this
-    /// error and continue. If several clients share the pipe, the first one
-    /// that is done makes it blocking again for the others, too.
+    /// error and continue. If several clients share the pipe, the one that made
+    /// it nonblocking makes it blocking again when it is done. After that,
+    /// `try_acquire` can block on the others.
     ///
     /// This only happens on unix.
     IncompatibleWithOlderMake(TryAcquireClient),
