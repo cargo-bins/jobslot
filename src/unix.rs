@@ -396,7 +396,8 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     n.try_into().map_err(|_| io::Error::last_os_error())
 }
 
-/// Like `read`, but never blocks, even without `O_NONBLOCK`.
+/// Like `read`, but doesn't wait for data, even without `O_NONBLOCK`. For a
+/// pipe, it can still wait for another reader that was faster.
 #[cfg(target_os = "dragonfly")]
 fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
     const O_FNONBLOCKING: c_int = 0x80000;

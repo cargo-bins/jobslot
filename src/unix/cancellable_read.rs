@@ -49,18 +49,18 @@ impl CancellableRead {
     /// once there is one.
     pub fn cancel(&self) {
         self.is_cancelled.store(true, Relaxed);
-        if !self.can_cancel() {
-            return;
-        }
 
         let reader = self.reader.lock().unwrap();
-        if let Some(thread) = *reader {
-            // Not on NetBSD: there, another thread can get the fd while `dup2`
-            // replaces it, and it doesn't need this.
-            if cfg!(not(target_os = "netbsd")) {
-                self.replace_file();
+        match *reader {
+            Some(thread) if self.can_cancel() => {
+                // Not on NetBSD: there, another thread can get the fd while
+                // `dup2` replaces it, and it doesn't need this.
+                if cfg!(not(target_os = "netbsd")) {
+                    self.replace_file();
+                }
+                interrupt(thread);
             }
-            interrupt(thread);
+            _ => (),
         }
     }
 
