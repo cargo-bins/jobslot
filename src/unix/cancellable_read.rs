@@ -1,7 +1,7 @@
 use std::{
     ffi::{c_int, CStr},
     fs::File,
-    io,
+    io::{self, Read},
     mem::MaybeUninit,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{
@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::{Acquired, Client};
+use super::{read_token, Acquired};
 
 /// A read of one token that blocks its thread until another one cancels it.
 #[derive(Debug)]
@@ -31,14 +31,15 @@ impl CancellableRead {
         })
     }
 
-    /// Like [`Client::acquire_allow_interrupts`], but once it is cancelled, it
-    /// returns anything but a token, unless it already got one.
+    /// Fails if a signal interrupts it, and returns `None` if somebody else set
+    /// `O_NONBLOCK` and there is no token. Once it is cancelled, it returns any
+    /// of these or another error, unless it already got a token.
     pub fn acquire(&self) -> io::Result<Option<Acquired>> {
         *self.reader.lock().unwrap() = Some(current_thread());
         let result = if self.is_cancelled.load(Relaxed) {
             Ok(None)
         } else {
-            Client::acquire_allow_interrupts(&self.file)
+            read_token(|buf| (&self.file).read(buf))
         };
         *self.reader.lock().unwrap() = None;
         result
@@ -149,6 +150,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::imp::Client;
 
     #[test]
     fn cancelling_loses_no_token() {

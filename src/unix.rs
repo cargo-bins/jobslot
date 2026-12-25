@@ -236,7 +236,7 @@ impl Client {
 
     pub fn acquire(&self) -> io::Result<Acquired> {
         loop {
-            match Self::acquire_allow_interrupts(&self.read) {
+            match read_token(|buf| (&self.read).read(buf)) {
                 Ok(Some(token)) => return Ok(token),
                 // Somebody else set `O_NONBLOCK`.
                 Ok(None) => {
@@ -246,12 +246,6 @@ impl Client {
                 Err(err) => return Err(err),
             }
         }
-    }
-
-    /// Like `acquire`, but fails if a signal interrupts it, and returns `None`
-    /// if somebody else set `O_NONBLOCK` and there is no token.
-    fn acquire_allow_interrupts(mut read: &File) -> io::Result<Option<Acquired>> {
-        read_token(|buf| read.read(buf))
     }
 
     /// Fails with `Unsupported` if it would block. This has no message, since
@@ -270,6 +264,7 @@ impl Client {
     }
 
     /// To wait for until `try_acquire` may get a token
+    #[cfg(feature = "tokio")]
     pub fn read_file(&self) -> &File {
         self.non_blocking_read.as_ref().unwrap_or(&self.read)
     }
