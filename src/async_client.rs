@@ -36,9 +36,10 @@ impl AsyncAcquireClient {
     ///
     /// It is cancel safe: dropping the future doesn't lose a token.
     ///
-    /// If a thread or thread pool waits for the jobserver, a future that waits can get a token
-    /// even if nobody polls it. So don't keep one around without polling it:
-    /// nobody else can use that token until the future is dropped.
+    /// If a thread or thread pool waits for the jobserver, a future that waits
+    /// can get a token even if nobody polls it. So don't keep one around
+    /// without polling it: nobody else can use that token until the future is
+    /// dropped.
     pub async fn acquire(&self) -> io::Result<Acquired> {
         self.0.acquire().await
     }
