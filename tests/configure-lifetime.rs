@@ -44,40 +44,32 @@ fn main() {
     let canary = dir.path().join("canary");
     std::fs::write(&canary, b"canary").unwrap();
 
-    // A pipe this client created, and a fifo passed as fds: both need the
-    // command to keep the client's fds open.
-    let clients = [
-        (jobslot::Client::new(1).unwrap(), JobserverConfig::new()),
-        (
-            jobslot::Client::new_with_fifo(1).unwrap(),
-            JobserverConfig::new().fifo_as_fds(true),
-        ),
-    ];
-    for (client, config) in clients {
-        let mut cmd = Command::new(env::current_exe().unwrap());
-        cmd.env("JOBSLOT_TEST_CHILD", "1")
-            .configure_jobserver(&client, &config);
-        assert_eq!(output(&mut cmd), "token");
+    // The command has to keep the client's fds open.
+    let client = jobslot::Client::new(1).unwrap();
+    let config = JobserverConfig::new();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.env("JOBSLOT_TEST_CHILD", "1")
+        .configure_jobserver(&client, &config);
+    assert_eq!(output(&mut cmd), "token");
 
-        drop(client);
-        let files = [File::open(&canary).unwrap(), File::open(&canary).unwrap()];
-        let flags = cmd
-            .get_envs()
-            .find(|(name, _)| *name == "CARGO_MAKEFLAGS")
-            .unwrap()
-            .1
-            .unwrap();
-        let (read, write) = named_fds(flags.to_str().unwrap());
-        for file in &files {
-            let fd = file.as_raw_fd();
-            assert!(
-                fd != read && fd != write,
-                "a file took a jobserver fd number"
-            );
-        }
-        for _ in 0..2 {
-            assert_eq!(output(&mut cmd), "token");
-        }
+    drop(client);
+    let files = [File::open(&canary).unwrap(), File::open(&canary).unwrap()];
+    let flags = cmd
+        .get_envs()
+        .find(|(name, _)| *name == "CARGO_MAKEFLAGS")
+        .unwrap()
+        .1
+        .unwrap();
+    let (read, write) = named_fds(flags.to_str().unwrap());
+    for file in &files {
+        let fd = file.as_raw_fd();
+        assert!(
+            fd != read && fd != write,
+            "a file took a jobserver fd number"
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(output(&mut cmd), "token");
     }
 }
 

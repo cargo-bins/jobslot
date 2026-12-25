@@ -15,12 +15,9 @@ use jobslot::{Client, JobserverConfig};
 #[test]
 fn limit_beyond_pipe_capacity() {
     // More tokens than the pipe holds: an error, not a hang.
-    let limit = 1 << 20;
-    for client in [Client::new(limit), Client::new_with_fifo(limit)] {
-        let err = client.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(err.to_string().contains("capacity"), "{}", err);
-    }
+    let err = Client::new(1 << 20).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(err.to_string().contains("capacity"), "{}", err);
 }
 
 fn env_of<'a>(cmd: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
@@ -59,17 +56,17 @@ fn config_picks_the_env_vars() {
 
 #[cfg(unix)]
 #[test]
-fn config_passes_fifo_by_path_unless_asked() {
-    let c = Client::new_with_fifo(1).unwrap();
+fn config_passes_fifo_as_fds_unless_asked() {
+    let c = Client::new(1).unwrap();
 
     let mut cmd = Command::new("true");
-    c.configure(&mut cmd, &JobserverConfig::new());
+    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(false));
     let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
     assert!(value.starts_with("-j --jobserver-auth=fifo:/"), "{}", value);
     assert!(!value.contains("--jobserver-fds"), "{}", value);
 
     let mut cmd = Command::new("true");
-    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(true));
+    c.configure(&mut cmd, &JobserverConfig::new());
     let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
     assert!(!value.contains("fifo:"), "{}", value);
     assert!(value.contains("--jobserver-auth="), "{}", value);
@@ -118,14 +115,12 @@ async fn server_multiple() {
 
 #[test]
 fn server_available() {
-    for c in [Client::new(10), Client::new_with_fifo(10)] {
-        let c = c.unwrap();
-        assert_eq!(c.available().unwrap(), 10);
-        let a = c.acquire().unwrap();
-        assert_eq!(c.available().unwrap(), 9);
-        drop(a);
-        assert_eq!(c.available().unwrap(), 10);
-    }
+    let c = Client::new(10).unwrap();
+    assert_eq!(c.available().unwrap(), 10);
+    let a = c.acquire().unwrap();
+    assert_eq!(c.available().unwrap(), 9);
+    drop(a);
+    assert_eq!(c.available().unwrap(), 10);
 }
 
 #[test]

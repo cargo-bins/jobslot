@@ -17,25 +17,14 @@ mod async_client;
 #[cfg(feature = "tokio")]
 pub use async_client::AsyncClient;
 
-/// The fds children get.
 #[derive(Debug)]
-enum ChildFds {
-    /// The numbers of the fds this process inherited. They are open across
-    /// exec, so children inherit them too.
-    Inherited { read: RawFd, write: RawFd },
-    /// Fds this client opened, which are close-on-exec. The write end is
-    /// `Client::write`.
-    Fifo { read: File },
-}
-
-#[derive(Debug)]
-struct Fifo {
+struct FifoPath {
     path: Box<Path>,
     /// Whether this client created the fifo, so it has to remove it.
     owned: bool,
 }
 
-impl Fifo {
+impl FifoPath {
     fn create() -> io::Result<Self> {
         let name = format!("__rust_jobslot_fifo_{:x}", random_u128()?);
         let path = fifo_dir(env::temp_dir()).join(name).into_boxed_path();
@@ -46,7 +35,7 @@ impl Fifo {
     }
 }
 
-impl Drop for Fifo {
+impl Drop for FifoPath {
     fn drop(&mut self) {
         if self.owned {
             fs::remove_file(&self.path).ok();
@@ -55,15 +44,26 @@ impl Drop for Fifo {
 }
 
 #[derive(Debug)]
+enum Source {
+    Fifo(FifoPath),
+    /// The numbers of the fds this process inherited. They are open across
+    /// exec, so children inherit them too.
+    Inherited {
+        read: RawFd,
+        write: RawFd,
+    },
+}
+
+#[derive(Debug)]
 pub struct Client {
+    /// Without `O_NONBLOCK`, which would break make < 4.4 if it uses the same
+    /// open file description.
     read: File,
     write: File,
-    /// Whether `read` has `O_NONBLOCK`. That is so unless other processes use
-    /// the same open file description: it would break make < 4.4.
-    nonblocking: bool,
-    child_fds: ChildFds,
-    /// `None` if children can't use its path.
-    fifo: Option<Fifo>,
+    /// Has an open file description of its own. `None` if the inherited pipe
+    /// can't be opened again.
+    non_blocking_read: Option<File>,
+    source: Source,
 }
 
 #[derive(Debug)]
@@ -72,27 +72,14 @@ pub struct Acquired {
 }
 
 impl Client {
-    /// It is a fifo, since a pipe can't be opened again on every unix, but
-    /// children only get its fds, for make < 4.4.
+    /// It is a fifo, since a pipe can't be opened again on every unix.
     pub fn new(limit: usize) -> io::Result<Self> {
-        Ok(Self {
-            // Dropping the `Fifo` removes it.
-            fifo: None,
-            ..Self::new_fifo(limit)?
-        })
-    }
-
-    pub fn new_fifo(limit: usize) -> io::Result<Self> {
         // I don't think the character written here matters, but I could be
         // wrong!
         const BUFFER: [u8; 128] = [b'|'; 128];
 
-        let fifo = Fifo::create()?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo.path)?;
+        let fifo = FifoPath::create()?;
+        let mut file = non_blocking_options().write(true).open(&fifo.path)?;
 
         let mut left = limit;
         while left > 0 {
@@ -118,7 +105,7 @@ impl Client {
     #[cfg(all(test, feature = "tokio"))]
     pub fn new_shared(limit: usize, fifo: bool) -> io::Result<Self> {
         let (read, mut write) = if fifo {
-            let fifo = Fifo::create()?;
+            let fifo = FifoPath::create()?;
             let write = File::options().read(true).write(true).open(&fifo.path)?;
             (File::open(&fifo.path)?, write)
         } else {
@@ -127,31 +114,40 @@ impl Client {
         };
         write.write_all(&vec![b'+'; limit])?;
 
-        let child_fds = ChildFds::Inherited {
+        let source = Source::Inherited {
             read: read.as_raw_fd(),
             write: write.as_raw_fd(),
         };
         Ok(Self {
             read,
             write,
-            nonblocking: false,
-            child_fds,
-            fifo: None,
+            non_blocking_read: None,
+            source,
         })
     }
 
-    fn open_fifo(fifo: Fifo) -> io::Result<Self> {
-        // With `O_NONBLOCK` this doesn't wait for somebody to open the other end.
-        let read = open_nonblocking(&fifo.path)?;
+    fn open_fifo(fifo: FifoPath) -> io::Result<Self> {
+        let open = |options: &mut OpenOptions| {
+            let file = options.open(&fifo.path)?;
+            // It may have been replaced after `from_fifo` checked it.
+            if is_pipe(&file)? {
+                Ok(file)
+            } else {
+                Err(io::Error::from(io::ErrorKind::InvalidInput))
+            }
+        };
+
+        // With `O_NONBLOCK` this doesn't wait for somebody to open the other
+        // end, and then the others don't, either.
+        let non_blocking_read = open(&mut non_blocking_options())?;
+        let write = open(File::options().write(true))?;
+        let read = open(File::options().read(true))?;
 
         Ok(Self {
             read,
-            write: OpenOptions::new().write(true).open(&fifo.path)?,
-            nonblocking: true,
-            child_fds: ChildFds::Fifo {
-                read: File::open(&fifo.path)?,
-            },
-            fifo: Some(fifo),
+            write,
+            non_blocking_read: Some(non_blocking_read),
+            source: Source::Fifo(fifo),
         })
     }
 
@@ -169,7 +165,7 @@ impl Client {
             return None;
         }
 
-        Self::open_fifo(Fifo {
+        Self::open_fifo(FifoPath {
             path: path.into(),
             owned: false,
         })
@@ -190,7 +186,7 @@ impl Client {
             return None;
         }
 
-        let child_fds = ChildFds::Inherited { read, write };
+        let source = Source::Inherited { read, write };
 
         let read = File::from(BorrowedFd::borrow_raw(read).try_clone_to_owned().ok()?);
         let write = File::from(BorrowedFd::borrow_raw(write).try_clone_to_owned().ok()?);
@@ -204,8 +200,8 @@ impl Client {
         // access to the file descriptors.
         let access_mode = |file| Some(get_fd_flags(file).ok()? & libc::O_ACCMODE);
 
-        if !is_pipe(&read)?
-            || !is_pipe(&write)?
+        if !is_pipe(&read).ok()?
+            || !is_pipe(&write).ok()?
             || !matches!(access_mode(&read)?, libc::O_RDONLY | libc::O_RDWR)
             || !matches!(access_mode(&write)?, libc::O_WRONLY | libc::O_RDWR)
         {
@@ -218,67 +214,59 @@ impl Client {
         // On macOS, it seems to be the same as `File::try_clone`.
         //
         // I tested this on macOS 14 and Linux 6.5.13
-        let private = if cfg!(any(target_os = "linux", target_os = "android")) {
-            open_nonblocking(format!("/dev/fd/{}", read.as_raw_fd()).as_ref()).ok()
+        let non_blocking_read = if cfg!(any(target_os = "linux", target_os = "android")) {
+            let path = format!("/dev/fd/{}", read.as_raw_fd());
+            non_blocking_options().open(path).ok()
         } else {
             None
         };
-        let nonblocking = private.is_some();
-        let read = private.unwrap_or(read);
 
         Some(Self {
             read,
             write,
-            nonblocking,
-            child_fds,
-            fifo: None,
+            non_blocking_read,
+            source,
         })
     }
 
     pub fn acquire(&self) -> io::Result<Acquired> {
         loop {
-            // Ignore EAGAIN and keep trying if that happens
-            if let Some(token) = Self::read_token(&self.read)? {
-                return Ok(token);
-            }
-
-            poll_readable(&self.read, -1)?;
-        }
-    }
-
-    /// Returns `None` if it would block, but `file` has `O_NONBLOCK`.
-    fn read_token(mut file: &File) -> io::Result<Option<Acquired>> {
-        Self::read_token_with(|buf| file.read(buf))
-    }
-
-    fn read_token_with(
-        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<Option<Acquired>> {
-        let mut buf = [0];
-        loop {
-            match read(&mut buf) {
-                Ok(1) => break Ok(Some(Acquired { byte: buf[0] })),
-                Ok(_) => break Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-
-                // Interrupted by signal, try again
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(None),
-
-                Err(e) => break Err(e),
+            match Self::acquire_allow_interrupts(&self.read) {
+                Ok(Some(token)) => return Ok(token),
+                // Somebody else set `O_NONBLOCK`.
+                Ok(None) => {
+                    poll_readable(&self.read, -1)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                Err(err) => return Err(err),
             }
         }
     }
 
+    /// Like `acquire`, but fails if a signal interrupts it, and returns `None`
+    /// if somebody else set `O_NONBLOCK` and there is no token.
+    fn acquire_allow_interrupts(mut read: &File) -> io::Result<Option<Acquired>> {
+        read_token(|buf| read.read(buf))
+    }
+
+    /// Fails with `Unsupported` if it would block. This has no message, since
+    /// `AsyncClient` handles it, and a message needs an allocation.
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        if self.nonblocking {
-            Self::read_token(&self.read)
-        } else {
-            Self::read_token_with(|buf| read_nowait(&self.read, buf))
+        loop {
+            let result = read_token(|buf| match &self.non_blocking_read {
+                Some(file) => (&*file).read(buf),
+                None => read_nowait(&self.read, buf),
+            });
+            match result {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                result => return result,
+            }
         }
     }
 
+    /// To wait for until `try_acquire` may get a token
     pub fn read_file(&self) -> &File {
-        &self.read
+        self.non_blocking_read.as_ref().unwrap_or(&self.read)
     }
 
     pub fn release(&self, data: Option<&Acquired>) -> io::Result<()> {
@@ -308,26 +296,23 @@ impl Client {
     /// otherwise the fd numbers could name unrelated files by then, or
     /// nothing at all.
     pub fn configure<Cmd: Command>(self: &Arc<Self>, cmd: &mut Cmd, fifo_as_fds: bool) -> OsString {
-        if let (Some(fifo), false) = (&self.fifo, fifo_as_fds) {
-            let mut value = OsString::from("-j --jobserver-auth=fifo:");
-            value.push(fifo.path.as_os_str());
-            return value;
-        }
-
-        let (read, write, ours) = match &self.child_fds {
-            ChildFds::Fifo { read } => (read.as_raw_fd(), self.write.as_raw_fd(), true),
-            ChildFds::Inherited { read, write } => (*read, *write, false),
+        let (read, write) = match &self.source {
+            Source::Fifo(fifo) if !fifo_as_fds => {
+                let mut value = OsString::from("-j --jobserver-auth=fifo:");
+                value.push(fifo.path.as_os_str());
+                return value;
+            }
+            Source::Fifo(_) => {
+                let client = self.clone();
+                let f = move || {
+                    clear_cloexec(client.read.as_raw_fd())?;
+                    clear_cloexec(client.write.as_raw_fd())
+                };
+                unsafe { cmd.pre_exec(f) };
+                (self.read.as_raw_fd(), self.write.as_raw_fd())
+            }
+            Source::Inherited { read, write } => (*read, *write),
         };
-
-        if ours {
-            let client = self.clone();
-            let f = move || {
-                let _ = &client;
-                clear_cloexec(read)?;
-                clear_cloexec(write)
-            };
-            unsafe { cmd.pre_exec(f) };
-        }
 
         // Older implementations of make use `--jobserver-fds` and newer
         // implementations use `--jobserver-auth`, pass both to try to catch
@@ -357,11 +342,10 @@ fn fifo_dir(dir: PathBuf) -> PathBuf {
     }
 }
 
-fn open_nonblocking(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+fn non_blocking_options() -> OpenOptions {
+    let mut options = File::options();
+    options.read(true).custom_flags(libc::O_NONBLOCK);
+    options
 }
 
 // start of syscalls
@@ -384,8 +368,8 @@ fn cvt(t: c_int) -> io::Result<c_int> {
     }
 }
 
-fn is_pipe(file: &File) -> Option<bool> {
-    Some(file.metadata().ok()?.file_type().is_fifo())
+fn is_pipe(file: &File) -> io::Result<bool> {
+    Ok(file.metadata()?.file_type().is_fifo())
 }
 
 /// Like `read`, but never blocks, even without `O_NONBLOCK`.
@@ -416,11 +400,18 @@ fn read_nowait(file: &File, buf: &mut [u8]) -> io::Result<usize> {
 
 #[cfg(not(target_os = "linux"))]
 fn read_nowait(_: &File, _: &mut [u8]) -> io::Result<usize> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "`try_acquire` needs `O_NONBLOCK` on the jobserver's anonymous pipe, \
-         which other processes share, and this breaks make < 4.4",
-    ))
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Returns `None` if `read` would block.
+fn read_token(read: impl FnOnce(&mut [u8]) -> io::Result<usize>) -> io::Result<Option<Acquired>> {
+    let mut buf = [0];
+    match read(&mut buf) {
+        Ok(1) => Ok(Some(Acquired { byte: buf[0] })),
+        Ok(_) => Err(io::ErrorKind::UnexpectedEof.into()),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Waits until reading from `file` returns something, which may also be an
@@ -472,16 +463,28 @@ mod tests {
         let var = format!("{},{}", read.as_raw_fd(), write.as_raw_fd());
         let read = File::from(OwnedFd::from(read));
         let inherited = unsafe { Client::open(var.as_bytes()) }.unwrap();
-        assert_eq!(is_nonblocking(&inherited.read), inherited.nonblocking);
-        assert!(!is_nonblocking(&read));
-        #[cfg(target_os = "linux")]
-        assert!(inherited.nonblocking);
-
         let created = Client::new(1).unwrap();
-        let ChildFds::Fifo { read } = &created.child_fds else {
-            panic!("{:?}", created);
-        };
-        assert!(is_nonblocking(&created.read) && created.nonblocking);
-        assert!(!is_nonblocking(read) && !is_nonblocking(&created.write));
+
+        for file in [&read, &inherited.read, &created.read, &created.write] {
+            assert!(!is_nonblocking(file));
+        }
+        if cfg!(target_os = "linux") {
+            assert!(is_nonblocking(
+                inherited.non_blocking_read.as_ref().unwrap()
+            ));
+        }
+        assert!(is_nonblocking(created.non_blocking_read.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn only_a_fifo_is_a_fifo() {
+        let fifo = FifoPath::create().unwrap();
+        assert!(Client::from_fifo(&fifo.path).is_some());
+
+        // As if it was replaced after the check
+        fs::remove_file(&fifo.path).unwrap();
+        File::create_new(&fifo.path).unwrap();
+        assert!(Client::from_fifo(&fifo.path).is_none());
+        Client::open_fifo(fifo).unwrap_err();
     }
 }
