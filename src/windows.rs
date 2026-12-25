@@ -1,13 +1,9 @@
 use std::{
-    ffi::{c_void, CStr, CString, OsString},
-    future::Future,
+    ffi::{CStr, CString, OsString},
     io,
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
-    pin::Pin,
     ptr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    task::{Context, Poll, Waker},
 };
 
 use windows_sys::Win32::{
@@ -16,16 +12,17 @@ use windows_sys::Win32::{
     },
     System::{
         Threading::{
-            CloseThreadpoolWait, CreateSemaphoreA, CreateThreadpoolWait,
-            DisassociateCurrentThreadFromCallback, ReleaseSemaphore, SetThreadpoolWait,
-            WaitForSingleObject, WaitForThreadpoolWaitCallbacks, INFINITE, PTP_CALLBACK_INSTANCE,
-            PTP_WAIT, SEMAPHORE_MODIFY_STATE, THREAD_SYNCHRONIZE as SYNCHRONIZE,
+            CreateSemaphoreA, ReleaseSemaphore, WaitForSingleObject, INFINITE,
+            SEMAPHORE_MODIFY_STATE, THREAD_SYNCHRONIZE as SYNCHRONIZE,
         },
         WindowsProgramming::OpenSemaphoreA,
     },
 };
 
 use crate::{random_u128, Command};
+
+mod async_client;
+pub use async_client::AsyncClient;
 
 #[derive(Debug)]
 pub struct Client {
@@ -111,13 +108,6 @@ impl Client {
         self.acquire_inner(0)
     }
 
-    pub fn acquire_async(&self) -> AcquireFuture<'_> {
-        AcquireFuture {
-            client: self,
-            wait: None,
-        }
-    }
-
     pub fn release(&self, _data: Option<&Acquired>) -> io::Result<()> {
         self.release_inner(None)
     }
@@ -159,121 +149,6 @@ impl Client {
             Ok(prev + 1)
         } else {
             Ok(0)
-        }
-    }
-}
-
-/// Waits for the semaphore on the system's thread pool.
-///
-/// Dropping it either stops waiting or releases the token that it got.
-#[derive(Debug)]
-pub struct AcquireFuture<'a> {
-    client: &'a Client,
-    /// `None` if it isn't waiting.
-    wait: Option<Wait>,
-}
-
-/// A wait of the thread pool, which takes at most one token.
-///
-/// If it is cancelled just when it took one, Windows still runs the callback.
-/// Wine 9 doesn't, so the token is lost there.
-#[derive(Debug)]
-struct Wait {
-    pool_wait: PTP_WAIT,
-    /// `on_acquired` uses it, too.
-    state: Arc<Mutex<State>>,
-}
-
-#[derive(Debug)]
-enum State {
-    Waiting(Waker),
-    Acquired,
-}
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Wait {
-    fn new(client: &Client, waker: Waker) -> io::Result<Self> {
-        let state = Arc::new(Mutex::new(State::Waiting(waker)));
-
-        // SAFETY: `state` and the semaphore live until `cancel` returns.
-        let pool_wait = unsafe {
-            CreateThreadpoolWait(
-                Some(on_acquired),
-                Arc::as_ptr(&state) as *mut _,
-                ptr::null(),
-            )
-        };
-        if pool_wait == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe { SetThreadpoolWait(pool_wait, client.sem.as_raw_handle(), ptr::null()) };
-
-        Ok(Self { pool_wait, state })
-    }
-
-    /// Returns whether it took a token.
-    fn cancel(self) -> bool {
-        // SAFETY: After this, the callback is done with `state`: if the pool
-        // took a token already, it still runs, and this waits for it.
-        unsafe {
-            SetThreadpoolWait(self.pool_wait, ptr::null_mut(), ptr::null());
-            WaitForThreadpoolWaitCallbacks(self.pool_wait, FALSE);
-            CloseThreadpoolWait(self.pool_wait);
-        }
-        matches!(*lock(&self.state), State::Acquired)
-    }
-}
-
-/// The thread pool took a token from the semaphore.
-unsafe extern "system" fn on_acquired(
-    instance: PTP_CALLBACK_INSTANCE,
-    state: *mut c_void,
-    _wait: PTP_WAIT,
-    _result: u32,
-) {
-    // SAFETY: `Wait` keeps it alive until this calls
-    // `DisassociateCurrentThreadFromCallback`.
-    let state = unsafe { &*(state as *const Mutex<State>) };
-    let old = mem::replace(&mut *lock(state), State::Acquired);
-
-    // From here on `cancel` doesn't wait for this callback, since waking can
-    // run any code, even drop the future.
-    unsafe { DisassociateCurrentThreadFromCallback(instance) };
-    if let State::Waiting(waker) = old {
-        waker.wake();
-    }
-}
-
-impl Future for AcquireFuture<'_> {
-    type Output = io::Result<Acquired>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if let Some(wait) = &self.wait {
-            let mut state = lock(&wait.state);
-            if let State::Waiting(waker) = &mut *state {
-                let old = mem::replace(waker, cx.waker().clone());
-                // Dropping a waker can run any code, so don't hold the lock.
-                drop(state);
-                drop(old);
-                return Poll::Pending;
-            }
-        } else {
-            self.wait = Some(Wait::new(self.client, cx.waker().clone())?);
-            return Poll::Pending;
-        }
-
-        self.wait.take().unwrap().cancel();
-        Poll::Ready(Ok(Acquired))
-    }
-}
-
-impl Drop for AcquireFuture<'_> {
-    fn drop(&mut self) {
-        if self.wait.take().is_some_and(Wait::cancel) {
-            let _ = self.client.release(None);
         }
     }
 }
