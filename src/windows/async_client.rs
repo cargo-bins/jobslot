@@ -8,12 +8,9 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use windows_sys::Win32::{
-    Foundation::FALSE,
-    System::Threading::{
-        CloseThreadpoolWait, CreateThreadpoolWait, DisassociateCurrentThreadFromCallback,
-        SetThreadpoolWait, WaitForThreadpoolWaitCallbacks, PTP_CALLBACK_INSTANCE, PTP_WAIT,
-    },
+use windows_sys::Win32::System::Threading::{
+    CloseThreadpoolWait, CreateThreadpoolWait, SetThreadpoolWait, SetThreadpoolWaitEx,
+    PTP_CALLBACK_INSTANCE, PTP_WAIT,
 };
 
 use crate::{imp, Acquired, Client};
@@ -41,12 +38,12 @@ impl AsyncClient {
 /// A wait for the semaphore on the system's thread pool. It takes at most one
 /// token.
 ///
-/// If it is cancelled just when it took one, Windows still runs the callback.
-/// Wine 9 doesn't, so the token is lost there.
+/// Wine 11 has no `SetThreadpoolWaitEx`, so dropping this crashes there.
 #[derive(Debug)]
 struct Wait {
     pool_wait: PTP_WAIT,
-    /// `on_acquired` uses it, too.
+    /// `on_acquired` has a reference of its own, since it may run after this is
+    /// dropped.
     state: Arc<Mutex<State>>,
 }
 
@@ -56,6 +53,8 @@ struct State {
     /// is leaked.
     client: Client,
     waker: Option<Waker>,
+    /// `on_acquired` has run, and closed `pool_wait`.
+    has_run: bool,
     /// If nobody takes it, dropping it releases the token.
     acquired: Option<Acquired>,
 }
@@ -69,24 +68,27 @@ impl Wait {
         let state = Arc::new(Mutex::new(State {
             client: client.clone(),
             waker: None,
+            has_run: false,
             acquired: None,
         }));
 
-        // SAFETY: `state`, which owns the semaphore, lives until `drop` is
-        // done, or forever if `Wait` is leaked.
-        let pool_wait = unsafe {
-            CreateThreadpoolWait(
+        let callback_state = Arc::into_raw(state.clone());
+        // SAFETY: `callback_state` owns the semaphore, too.
+        unsafe {
+            let pool_wait = CreateThreadpoolWait(
                 Some(on_acquired),
-                Arc::as_ptr(&state) as *mut _,
+                callback_state.cast_mut().cast(),
                 ptr::null(),
-            )
-        };
-        if pool_wait == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        unsafe { SetThreadpoolWait(pool_wait, client.0.sem.as_raw_handle(), ptr::null()) };
+            );
+            if pool_wait == 0 {
+                let err = io::Error::last_os_error();
+                drop(Arc::from_raw(callback_state));
+                return Err(err);
+            }
+            SetThreadpoolWait(pool_wait, client.0.sem.as_raw_handle(), ptr::null());
 
-        Ok(Self { pool_wait, state })
+            Ok(Self { pool_wait, state })
+        }
     }
 
     fn poll_acquired(&self, cx: &mut Context<'_>) -> Poll<Acquired> {
@@ -102,37 +104,52 @@ impl Wait {
     }
 }
 
+/// Unlike `WaitForThreadpoolWaitCallbacks`, this never blocks.
 impl Drop for Wait {
     fn drop(&mut self) {
-        // SAFETY: After this, the callback is done with `state`: if the pool
-        // took a token already, it still runs, and this waits for it.
+        let state = lock(&self.state);
+        if state.has_run {
+            return;
+        }
+
+        // SAFETY: `on_acquired` closes `pool_wait`, but only once it has the lock.
         unsafe {
-            SetThreadpoolWait(self.pool_wait, ptr::null_mut(), ptr::null());
-            WaitForThreadpoolWaitCallbacks(self.pool_wait, FALSE);
-            CloseThreadpoolWait(self.pool_wait);
+            let is_cancelled = SetThreadpoolWaitEx(
+                self.pool_wait,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+            );
+            if is_cancelled != 0 {
+                // `on_acquired` never runs, so do its cleanup here.
+                CloseThreadpoolWait(self.pool_wait);
+                drop(Arc::from_raw(Arc::as_ptr(&self.state)));
+            }
+            // Else the thread pool took a token, and `on_acquired` is about to
+            // run and releases it. Closing `pool_wait` here could stop that.
         }
     }
 }
 
 /// The thread pool took a token from the semaphore.
 unsafe extern "system" fn on_acquired(
-    instance: PTP_CALLBACK_INSTANCE,
+    _instance: PTP_CALLBACK_INSTANCE,
     state: *mut c_void,
-    _wait: PTP_WAIT,
+    pool_wait: PTP_WAIT,
     _result: u32,
 ) {
-    // SAFETY: `Wait` keeps it alive until this calls
-    // `DisassociateCurrentThreadFromCallback`.
-    let state = unsafe { &*(state as *const Mutex<State>) };
+    // SAFETY: It is from `Arc::into_raw`, and this runs at most once. If the
+    // future is gone, this is the last reference and releases the token.
+    let state = unsafe { Arc::from_raw(state.cast_const().cast::<Mutex<State>>()) };
     let waker = {
-        let mut state = lock(state);
+        let mut state = lock(&state);
+        state.has_run = true;
         state.acquired = Some(Acquired::new(&state.client, imp::Acquired));
+        // SAFETY: `Wait` doesn't use it after `has_run`.
+        unsafe { CloseThreadpoolWait(pool_wait) };
         state.waker.take()
     };
 
-    // From here on, dropping `Wait` doesn't wait for this callback: waking can
-    // run any code, even drop the future.
-    unsafe { DisassociateCurrentThreadFromCallback(instance) };
     if let Some(waker) = waker {
         waker.wake();
     }
