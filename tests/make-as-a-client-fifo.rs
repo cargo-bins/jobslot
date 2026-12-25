@@ -29,7 +29,7 @@ fn main() {
         return;
     }
 
-    let c = Client::new_with_fifo(1).unwrap();
+    let c = Client::new(1).unwrap();
     let td = tempfile::tempdir().unwrap();
 
     let prog = env::var("MAKE").unwrap_or_else(|_| "make".to_string());

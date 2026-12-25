@@ -1,9 +1,6 @@
-use std::{
-    ffi::OsString,
-    io, mem,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
-    task::Waker,
-};
+use std::{ffi::OsString, io};
+
+use tokio::sync::Semaphore;
 
 use crate::Command;
 
@@ -11,73 +8,41 @@ mod async_client;
 pub use async_client::AsyncClient;
 
 #[derive(Debug)]
-pub struct Client {
-    state: Mutex<State>,
-    cvar: Condvar,
-}
+pub struct Client(Semaphore);
 
 #[derive(Debug)]
-struct State {
-    count: usize,
-    wakers: Vec<Waker>,
-}
-
-#[derive(Debug)]
-pub struct Acquired(());
+pub struct Acquired;
 
 impl Client {
     pub fn new(limit: usize) -> io::Result<Client> {
-        Ok(Client {
-            state: Mutex::new(State {
-                count: limit,
-                wakers: Vec::new(),
-            }),
-            cvar: Condvar::new(),
-        })
+        if limit > Semaphore::MAX_PERMITS {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Client(Semaphore::new(limit)))
     }
 
     pub unsafe fn open(_s: &[u8]) -> Option<Client> {
         None
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub fn acquire(&self) -> io::Result<Acquired> {
-        let mut state = self
-            .cvar
-            .wait_while(self.state(), |state| state.count == 0)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.count -= 1;
-        Ok(Acquired(()))
+        // `blocking_acquire` always panics in a runtime.
+        if let Some(acquired) = self.try_acquire()? {
+            return Ok(acquired);
+        }
+        self.0.blocking_acquire().expect("never closed").forget();
+        Ok(Acquired)
     }
 
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        let mut state = self.state();
-        if state.count == 0 {
-            Ok(None)
-        } else {
-            state.count -= 1;
-            Ok(Some(Acquired(())))
-        }
+        Ok(self.0.try_acquire().ok().map(|permit| {
+            permit.forget();
+            Acquired
+        }))
     }
 
     pub fn release(&self, _data: Option<&Acquired>) -> io::Result<()> {
-        let wakers = {
-            let mut state = self.state();
-            state.count += 1;
-            mem::take(&mut state.wakers)
-        };
-
-        self.cvar.notify_one();
-
-        // Wake up all async wakers, even if there might not be enough tokens
-        // for everyone, to prevent any of them from being asleep forever: a
-        // task might not want the token anymore. The others will add
-        // themselves back again.
-        wakers.into_iter().for_each(Waker::wake);
-
+        self.0.add_permits(1);
         Ok(())
     }
 
@@ -89,6 +54,6 @@ impl Client {
     }
 
     pub fn available(&self) -> io::Result<usize> {
-        Ok(self.state().count)
+        Ok(self.0.available_permits())
     }
 }
