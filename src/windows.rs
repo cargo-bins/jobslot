@@ -19,7 +19,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{random_u128, Command};
+use crate::{create_with_random_name, Command};
 
 #[derive(Debug)]
 pub struct Client {
@@ -41,14 +41,12 @@ impl Client {
         // back).
         let create_limit: i32 = if limit == 0 { 1 } else { limit };
 
-        let name = format!("__rust_jobslot_semaphore_{:x}", random_u128()?);
-        let c_name = CString::new(name.as_str())?;
-
-        let sem = create_semaphore(create_limit, &c_name)?;
-        let client = Client {
-            sem,
-            name: name.into_boxed_str(),
-        };
+        let client = create_with_random_name("__rust_jobslot_semaphore_", |name| {
+            Ok(Client {
+                sem: create_semaphore(create_limit, &CString::new(name)?)?,
+                name: name.into(),
+            })
+        })?;
         if create_limit != limit {
             client.acquire()?;
         }
@@ -161,5 +159,19 @@ fn create_semaphore(limit: i32, name: &CStr) -> io::Result<OwnedHandle> {
         // If the name is taken, it returns a handle to the existing object.
         Ok(sem) if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) => Ok(sem),
         _ => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taken_name() {
+        let client = Client::new(1).unwrap();
+        let name = CString::new(&*client.name).unwrap();
+
+        let err = create_semaphore(1, &name).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 }
