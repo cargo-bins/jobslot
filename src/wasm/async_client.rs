@@ -1,8 +1,4 @@
-use std::{
-    future::poll_fn,
-    io,
-    task::{Context, Poll},
-};
+use std::io;
 
 use crate::{imp, Acquired, Client};
 
@@ -17,22 +13,8 @@ impl AsyncClient {
     }
 
     pub async fn acquire(&self) -> io::Result<Acquired> {
-        let data = poll_fn(|cx| self.poll_acquire(cx)).await;
-        Ok(Acquired::new(&self.client, data))
-    }
-
-    fn poll_acquire(&self, cx: &mut Context<'_>) -> Poll<imp::Acquired> {
-        let mut state = self.client.0.state();
-
-        if state.count == 0 {
-            // `release` wakes and removes all wakers.
-            if !state.wakers.iter().any(|w| w.will_wake(cx.waker())) {
-                state.wakers.push(cx.waker().clone());
-            }
-            Poll::Pending
-        } else {
-            state.count -= 1;
-            Poll::Ready(imp::Acquired(()))
-        }
+        let semaphore = &self.client.0 .0;
+        semaphore.acquire().await.expect("never closed").forget();
+        Ok(Acquired::new(&self.client, imp::Acquired))
     }
 }

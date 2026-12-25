@@ -2,7 +2,7 @@ use std::{fs::File, io, sync::Arc, thread};
 
 use tokio::{
     io::{unix::AsyncFd, Interest},
-    sync::{oneshot, Mutex},
+    sync::{oneshot, Mutex, OwnedMutexGuard},
 };
 
 use super::poll_readable;
@@ -42,32 +42,47 @@ impl AsyncClient {
         }
     }
 
-    /// If another process takes the token first, reading blocks until there is
-    /// another one, so a thread has to do it.
     async fn acquire_in_thread(&self) -> io::Result<Acquired> {
         let is_readable = || poll_readable(self.read.get_ref(), 0);
-        let turn = loop {
+        loop {
             self.wait_until_ready(|| Ok(is_readable()?.then_some(())))
                 .await?;
 
             let turn = self.turn.clone().lock_owned().await;
             // The previous thread may have taken the token.
             if is_readable()? {
-                break turn;
+                if let Some(acquired) = self.read_in_thread(turn).await? {
+                    return Ok(acquired);
+                }
             }
-        };
+        }
+    }
 
+    /// If another process takes the token first, reading blocks until there is
+    /// another one, so a thread has to do it.
+    ///
+    /// Returns `None` if the read ends without a token.
+    async fn read_in_thread(&self, turn: OwnedMutexGuard<()>) -> io::Result<Option<Acquired>> {
         let client = self.client.clone();
         let (tx, rx) = oneshot::channel();
         thread::Builder::new()
             .name("jobslot-acquire".into())
             .spawn(move || {
                 let _turn = turn;
+                if tx.is_closed() {
+                    return;
+                }
+
+                let result = match client.0.acquire_allow_interrupts() {
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(None),
+                    result => result,
+                };
                 // If the future is gone, this drops the token, so releases it.
-                let _ = tx.send(client.acquire());
+                let _ = tx.send(result.map(|data| Some(Acquired::new(&client, data?))));
             })?;
 
-        rx.await.expect("the thread always sends")
+        rx.await
+            .expect("the thread only stops early if this is dropped")
     }
 
     /// Waits until `f` returns `Some`.

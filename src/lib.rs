@@ -16,13 +16,10 @@
 //! Starting from GNU `make` version 4.4, named pipe becomes the default way
 //! in communication on Unix, which is supported by this crate.
 //!
-//! [`Client::new`] and [`Client::new_with_fifo`] both create one, in
-//! [`env::temp_dir`]. However, [`Client::new`] removes it at once and passes it
-//! by fds to keep backwards compatibility with existing programs, e.g.
-//! make < 4.4.
-//!
-//! [`Client::configure`] passes a fifo by its path, unless
-//! [`JobserverConfig::fifo_as_fds`] is set.
+//! [`Client::new`] creates one, in [`env::temp_dir`]. However,
+//! [`Client::configure`] passes it by fds to keep backwards compatibility with
+//! existing programs, e.g. make < 4.4, unless you turn
+//! [`JobserverConfig::fifo_as_fds`] off.
 //!
 //! The jobserver protocol in `make` also dictates when tokens are acquired to
 //! run child work, and clients using this crate should take care to implement
@@ -30,8 +27,8 @@
 //!
 //! ## Differences from `jobserver`
 //!
-//!  - [`Client::new_with_fifo`] creates a named pipe, and [`JobserverConfig`]
-//!    says which environment variables to set and how to pass a named pipe
+//!  - [`JobserverConfig`] says which environment variables to set and how to
+//!    pass the jobserver, as a named pipe or as fds
 //!  - Works with `tokio::process::Command` or any other type that implements
 //!    [`Command`]
 //!  - `AsyncAcquireClient` waits for a token without blocking the thread
@@ -244,7 +241,7 @@ impl<T: Command> Command for &mut T {
 /// passes the jobserver.
 ///
 /// By default it sets only `CARGO_MAKEFLAGS`, which is what `cargo` reads,
-/// and passes a fifo by its path.
+/// and passes a fifo as fds.
 #[derive(Clone, Debug)]
 #[must_use = "it does nothing until it is passed to `Client::configure`"]
 pub struct JobserverConfig {
@@ -261,13 +258,13 @@ impl Default for JobserverConfig {
 }
 
 impl JobserverConfig {
-    /// Sets only `CARGO_MAKEFLAGS` and passes a fifo by its path.
+    /// Sets only `CARGO_MAKEFLAGS` and passes a fifo as fds.
     pub const fn new() -> Self {
         Self {
             cargo: true,
             make: false,
             envs: Vec::new(),
-            fifo_as_fds: false,
+            fifo_as_fds: true,
         }
     }
 
@@ -296,7 +293,7 @@ impl JobserverConfig {
 
     /// Whether to pass a fifo jobserver as the client's file descriptors
     /// instead of its path, for programs that don't understand
-    /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. Off by default.
+    /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. On by default.
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
     /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
@@ -391,19 +388,6 @@ impl Client {
         imp::Client::new(limit).map(Self::new_inner)
     }
 
-    /// Same as [`Client::new`] except that, on unix, [`Client::configure`]
-    /// passes the fifo by its path instead of fds.
-    pub fn new_with_fifo(limit: usize) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            imp::Client::new_fifo(limit).map(Self::new_inner)
-        }
-        #[cfg(not(unix))]
-        {
-            Self::new(limit)
-        }
-    }
-
     fn new_inner(inner: imp::Client) -> Self {
         Self(Arc::new(inner))
     }
@@ -494,6 +478,11 @@ impl Client {
     /// If an I/O error happens while acquiring a token then this function will
     /// return immediately with the error. If an error is returned then a token
     /// was not acquired.
+    ///
+    /// # Panics
+    ///
+    /// On platforms other than Unix and Windows, this panics if it has to wait
+    /// in a tokio runtime.
     pub fn acquire(&self) -> io::Result<Acquired> {
         let data = self.0.acquire()?;
         Ok(Acquired::new(self, data))
@@ -540,16 +529,14 @@ impl Client {
     ///
     /// ## Platform-specific behavior
     ///
-    /// On Unix, for fds this client opened (with [`Client::new`], or a fifo
-    /// passed as fds), this also lets the two file descriptors be
-    /// inherited by the child, and `cmd` keeps them open for as long as it
-    /// lives, even after every `Client` is dropped. That needs a `pre_exec`
-    /// hook, so `Command` can't use `posix_spawn`.
+    /// On Unix, for a fifo passed as fds, this also lets the two file
+    /// descriptors be inherited by the child, and `cmd` keeps them open for as
+    /// long as it lives, even after every `Client` is dropped. That needs a
+    /// `pre_exec` hook, so `Command` can't use `posix_spawn`.
     ///
-    /// `cmd` does not keep a fifo passed by its path (the default for
-    /// [`Client::new_with_fifo`], whose fifo is removed when the last `Client`
-    /// is dropped) or a Windows semaphore alive: keep a `Client` until the
-    /// children no longer need the jobserver.
+    /// `cmd` does not keep a fifo passed by its path (which is removed when the
+    /// last `Client` is dropped) or a Windows semaphore alive: keep a `Client`
+    /// until the children no longer need the jobserver.
     ///
     /// If `config` sets no environment variable, this does nothing. Otherwise
     /// it removes `CARGO_MAKEFLAGS` if `config` doesn't set it, see

@@ -11,8 +11,7 @@ An implementation of the GNU make jobserver for Rust
 
 ## Differences from `jobserver`
 
- - `Client::new_with_fifo` creates a named pipe, and `JobserverConfig` says which environment variables to set
-   and how to pass a named pipe
+ - `JobserverConfig` says which environment variables to set and how to pass the jobserver, as a named pipe or as fds
  - Works with `tokio::process::Command` or any other type that implements `jobslot::Command`
  - `AsyncAcquireClient` waits for a token without blocking the thread
  - `Client::try_acquire` and `AsyncAcquireClient` replace the helper thread, and never need a signal handler
