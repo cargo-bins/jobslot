@@ -137,6 +137,26 @@ fn check_dropping_a_waiter(client: Client) {
     releaser.join().unwrap();
 }
 
+/// A future that nobody polls keeps at most the token it got.
+#[cfg(unix)]
+#[tokio::test]
+async fn unpolled_waiter_does_not_block_others() {
+    for client in clients(2) {
+        let async_client = async_client(&client);
+
+        let mut unpolled = std::pin::pin!(async_client.acquire());
+        let _ = unpolled
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+
+        tokio::time::timeout(Duration::from_secs(10), async_client.acquire())
+            .await
+            .expect("the other waiter blocks this one")
+            .map(drop)
+            .unwrap();
+    }
+}
+
 /// Even if nobody releases a token anymore. The thread has a clone of the
 /// client.
 #[cfg(unix)]

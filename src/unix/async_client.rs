@@ -1,12 +1,13 @@
 use std::{
     fs::File,
     io::{self, PipeReader},
+    sync::Arc,
     thread,
 };
 
 use tokio::{
     io::{unix::AsyncFd, Interest},
-    sync::{oneshot, Mutex},
+    sync::{oneshot, Mutex, OwnedMutexGuard},
 };
 
 use super::{poll, poll_readable};
@@ -23,9 +24,9 @@ enum Wait {
     /// The fd is a duplicate of the client's, since an fd can be registered
     /// only once.
     Readable(AsyncFd<File>),
-    /// Reading can block, so a thread has to do it. Locked while there is one:
-    /// more would only compete for the same tokens.
-    Thread(Mutex<()>),
+    /// Reading can block, so a thread has to do it. The thread holds the lock:
+    /// more threads would only compete for the same tokens.
+    Thread(Arc<Mutex<()>>),
 }
 
 impl AsyncClient {
@@ -36,7 +37,7 @@ impl AsyncClient {
             let read = unsafe { AsyncFd::register_with_interest(read, Interest::READABLE) }?;
             Wait::Readable(read)
         } else {
-            Wait::Thread(Mutex::default())
+            Wait::Thread(Arc::default())
         };
 
         Ok(Self { client, wait })
@@ -46,8 +47,8 @@ impl AsyncClient {
         let read = match &self.wait {
             Wait::Readable(read) => read,
             Wait::Thread(turn) => {
-                let _turn = turn.lock().await;
-                return acquire_in_thread(self.client.clone()).await;
+                let turn = turn.clone().lock_owned().await;
+                return acquire_in_thread(self.client.clone(), turn).await;
             }
         };
 
@@ -55,18 +56,16 @@ impl AsyncClient {
             return Ok(acquired);
         }
 
-        loop {
-            let mut ready_guard = read.readable().await?;
-
-            if let Some(acquired) = self.client.try_acquire()? {
-                return Ok(acquired);
-            }
-            ready_guard.clear_ready();
-        }
+        read.async_io(Interest::READABLE, |_| {
+            self.client
+                .try_acquire()?
+                .ok_or_else(|| io::ErrorKind::WouldBlock.into())
+        })
+        .await
     }
 }
 
-async fn acquire_in_thread(client: Client) -> io::Result<Acquired> {
+async fn acquire_in_thread(client: Client, turn: OwnedMutexGuard<()>) -> io::Result<Acquired> {
     let (tx, rx) = oneshot::channel();
     // If this future is dropped, that closes `_cancel`, which stops the thread.
     let (cancelled, _cancel) = io::pipe()?;
@@ -74,6 +73,7 @@ async fn acquire_in_thread(client: Client) -> io::Result<Acquired> {
     thread::Builder::new()
         .name("jobslot-acquire".into())
         .spawn(move || {
+            let _turn = turn;
             if let Some(result) = acquire_unless(&client, &cancelled).transpose() {
                 // If the future is gone, this drops the token, so releases it.
                 let _ = tx.send(result);
