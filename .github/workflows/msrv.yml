@@ -19,10 +19,15 @@ env:
 jobs:
   test:
     name: msrv
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        target:
+          - x86_64-unknown-linux-gnu
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
     defaults:
       run:
         shell: bash
@@ -34,6 +39,7 @@ jobs:
         run: |
           rustup toolchain add $MSRV nightly --no-self-update
           rustup default $MSRV
+          rustup target add "$CARGO_BUILD_TARGET"
       - name: Use minimal version and create Cargo.lock
         run: |
           ./avoid-dev-deps.sh
