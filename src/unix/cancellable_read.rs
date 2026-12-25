@@ -6,7 +6,7 @@ use std::{
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Mutex,
+        LazyLock, Mutex,
     },
 };
 
@@ -79,7 +79,7 @@ impl CancellableRead {
             target_os = "freebsd",
             target_os = "netbsd",
             target_os = "openbsd"
-        )) || (is_macos_10_15() && self.is_anonymous_pipe())
+        )) || (*IS_MACOS_10_15 && self.is_anonymous_pipe())
     }
 
     /// Unlike a fifo, it isn't on a device. For a fifo, `dup2` would wait for
@@ -90,7 +90,7 @@ impl CancellableRead {
 }
 
 /// Before that, `dup2` also waits for the read of a pipe.
-fn is_macos_10_15() -> bool {
+static IS_MACOS_10_15: LazyLock<bool> = LazyLock::new(|| {
     cfg!(target_os = "macos") && {
         let mut name = MaybeUninit::<libc::utsname>::zeroed();
         // SAFETY: `uname` writes strings, and without it they are empty.
@@ -102,7 +102,7 @@ fn is_macos_10_15() -> bool {
         let major = release.to_str().ok().and_then(|s| s.split('.').next());
         major.is_some_and(|major| major.parse().is_ok_and(|major: u32| major >= 19))
     }
-}
+});
 
 fn current_thread() -> c_int {
     cfg_select! {
@@ -115,6 +115,9 @@ fn current_thread() -> c_int {
 
 /// Makes a blocked syscall of this thread fail with `EINTR`, in the same way as
 /// the system's `pthread_cancel`.
+///
+/// `cancel` keeps `reader` locked, so the thread can't exit before this returns,
+/// and no other thread can have its id.
 fn interrupt(thread: c_int) {
     // `SIGTHR` is reserved for the system's thread library. Its handler does
     // nothing if the thread isn't cancelled.
@@ -128,6 +131,7 @@ fn interrupt(thread: c_int) {
             extern "C" {
                 fn thrkill(tid: libc::pid_t, sig: c_int, tcb: *mut libc::c_void) -> c_int;
             }
+            // `tcb` would only check that the id wasn't reused.
             unsafe { thrkill(thread, SIGTHR, std::ptr::null_mut()) };
         }
         // Not a signal. If the thread isn't blocked yet, its next syscall that
