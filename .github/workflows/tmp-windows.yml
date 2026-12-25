@@ -20,7 +20,4 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain add stable --no-self-update && rustup default stable
       - run: cargo test --all-features --lib --no-run
-      - run: |
-          for i in $(seq 40); do
-            cargo test -q --all-features --lib -- async_client || { echo "FAILED in round $i"; exit 1; }
-          done
+      - run: cargo test --release --all-features --lib -- release_then_cancel --nocapture
