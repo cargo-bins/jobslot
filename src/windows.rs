@@ -1,9 +1,13 @@
 use std::{
-    ffi::{CStr, CString, OsString},
+    ffi::{c_void, CStr, CString, OsString},
+    future::Future,
     io,
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
+    pin::Pin,
     ptr,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::{Context, Poll, Waker},
 };
 
 use windows_sys::Win32::{
@@ -12,9 +16,10 @@ use windows_sys::Win32::{
     },
     System::{
         Threading::{
-            CreateEventA, CreateSemaphoreA, ReleaseSemaphore, SetEvent, WaitForMultipleObjects,
-            WaitForSingleObject, INFINITE, SEMAPHORE_MODIFY_STATE,
-            THREAD_SYNCHRONIZE as SYNCHRONIZE,
+            CloseThreadpoolWait, CreateSemaphoreA, CreateThreadpoolWait,
+            DisassociateCurrentThreadFromCallback, ReleaseSemaphore, SetThreadpoolWait,
+            WaitForSingleObject, WaitForThreadpoolWaitCallbacks, INFINITE, PTP_CALLBACK_INSTANCE,
+            PTP_WAIT, SEMAPHORE_MODIFY_STATE, THREAD_SYNCHRONIZE as SYNCHRONIZE,
         },
         WindowsProgramming::OpenSemaphoreA,
     },
@@ -98,28 +103,19 @@ impl Client {
         }
     }
 
-    /// Returns `None` if `recheck` was signaled. Then no token was taken.
-    pub fn acquire_or_recheck(&self, recheck: &Recheck) -> io::Result<Option<Acquired>> {
-        // If both are signaled, the first one wins: don't take a token that
-        // nobody may need anymore.
-        const ACQUIRED: u32 = WAIT_OBJECT_0 + 1;
-
-        let handles = [recheck.0.as_raw_handle(), self.sem.as_raw_handle()];
-        let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
-
-        match r {
-            WAIT_OBJECT_0 => Ok(None),
-            ACQUIRED => Ok(Some(Acquired)),
-            _ => Err(io::Error::last_os_error()),
-        }
-    }
-
     pub fn can_try_acquire(&self) -> bool {
         true
     }
 
     pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
         self.acquire_inner(0)
+    }
+
+    pub fn acquire_async(&self) -> AcquireFuture<'_> {
+        AcquireFuture {
+            client: self,
+            wait: None,
+        }
     }
 
     pub fn release(&self, _data: Option<&Acquired>) -> io::Result<()> {
@@ -167,23 +163,115 @@ impl Client {
     }
 }
 
-/// Makes [`Client::acquire_or_recheck`] return.
+/// Waits for the semaphore on the system's thread pool.
+///
+/// Dropping it either stops waiting or releases the token that it got.
 #[derive(Debug)]
-pub struct Recheck(OwnedHandle);
+pub struct AcquireFuture<'a> {
+    client: &'a Client,
+    /// `None` if it isn't waiting.
+    wait: Option<Wait>,
+}
 
-impl Recheck {
-    pub fn new() -> io::Result<Self> {
-        // An auto-reset event without a name
-        unsafe {
-            HandleOrNull::from_raw_handle(CreateEventA(ptr::null(), FALSE, FALSE, ptr::null()))
+/// A wait of the thread pool, which takes at most one token.
+#[derive(Debug)]
+struct Wait {
+    pool_wait: PTP_WAIT,
+    /// `on_acquired` uses it, too.
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Debug)]
+enum State {
+    Waiting(Waker),
+    Acquired,
+}
+
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Wait {
+    fn new(client: &Client, waker: Waker) -> io::Result<Self> {
+        let state = Arc::new(Mutex::new(State::Waiting(waker)));
+
+        // SAFETY: `state` and the semaphore live until `cancel` returns.
+        let pool_wait = unsafe {
+            CreateThreadpoolWait(
+                Some(on_acquired),
+                Arc::as_ptr(&state) as *mut _,
+                ptr::null(),
+            )
+        };
+        if pool_wait == 0 {
+            return Err(io::Error::last_os_error());
         }
-        .try_into()
-        .map(Self)
-        .map_err(|_| io::Error::last_os_error())
+        unsafe { SetThreadpoolWait(pool_wait, client.sem.as_raw_handle(), ptr::null()) };
+
+        Ok(Self { pool_wait, state })
     }
 
-    pub fn signal(&self) {
-        unsafe { SetEvent(self.0.as_raw_handle()) };
+    /// Returns whether it took a token.
+    fn cancel(self) -> bool {
+        // SAFETY: After this, the callback is done with `state`: if the pool
+        // took a token already, it still runs, and this waits for it.
+        unsafe {
+            SetThreadpoolWait(self.pool_wait, ptr::null_mut(), ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.pool_wait, FALSE);
+            CloseThreadpoolWait(self.pool_wait);
+        }
+        matches!(*lock(&self.state), State::Acquired)
+    }
+}
+
+/// The thread pool took a token from the semaphore.
+unsafe extern "system" fn on_acquired(
+    instance: PTP_CALLBACK_INSTANCE,
+    state: *mut c_void,
+    _wait: PTP_WAIT,
+    _result: u32,
+) {
+    // SAFETY: `Wait` keeps it alive until this calls
+    // `DisassociateCurrentThreadFromCallback`.
+    let state = unsafe { &*(state as *const Mutex<State>) };
+    let old = mem::replace(&mut *lock(state), State::Acquired);
+
+    // From here on `cancel` doesn't wait for this callback, since waking can
+    // run any code, even drop the future.
+    unsafe { DisassociateCurrentThreadFromCallback(instance) };
+    if let State::Waiting(waker) = old {
+        waker.wake();
+    }
+}
+
+impl Future for AcquireFuture<'_> {
+    type Output = io::Result<Acquired>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(wait) = &self.wait {
+            let mut state = lock(&wait.state);
+            if let State::Waiting(waker) = &mut *state {
+                let old = mem::replace(waker, cx.waker().clone());
+                // Dropping a waker can run any code, so don't hold the lock.
+                drop(state);
+                drop(old);
+                return Poll::Pending;
+            }
+        } else {
+            self.wait = Some(Wait::new(self.client, cx.waker().clone())?);
+            return Poll::Pending;
+        }
+
+        self.wait.take().unwrap().cancel();
+        Poll::Ready(Ok(Acquired))
+    }
+}
+
+impl Drop for AcquireFuture<'_> {
+    fn drop(&mut self) {
+        if self.wait.take().is_some_and(Wait::cancel) {
+            let _ = self.client.release(None);
+        }
     }
 }
 

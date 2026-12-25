@@ -1,13 +1,13 @@
 #[cfg(unix)]
 use std::fs::File;
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use std::sync::Arc;
 use std::{io, ops};
 
 #[cfg(unix)]
 use tokio::io::{unix::AsyncFd, Interest};
 
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use crate::waiters::Waiters;
 use crate::{Acquired, Client};
 
@@ -22,17 +22,16 @@ use crate::{Acquired, Client};
 #[derive(Debug)]
 pub struct AsyncAcquireClient {
     client: Client,
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     wait: Wait,
 }
 
 /// How to wait for a token
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 #[derive(Debug)]
 enum Wait {
     /// The fd is a duplicate of the client's, since an fd can be registered
     /// only once.
-    #[cfg(unix)]
     Readable(AsyncFd<File>),
     Thread(Arc<Waiters>),
 }
@@ -62,12 +61,10 @@ impl AsyncAcquireClient {
         } else {
             Wait::Thread(Waiters::new(&client.0)?)
         };
-        #[cfg(windows)]
-        let wait = Wait::Thread(Waiters::new(&client.0)?);
 
         Ok(Self {
             client,
-            #[cfg(any(unix, windows))]
+            #[cfg(unix)]
             wait,
         })
     }
@@ -88,9 +85,8 @@ impl AsyncAcquireClient {
             }
         }
 
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         let data = match &self.wait {
-            #[cfg(unix)]
             Wait::Readable(read) => loop {
                 let mut ready_guard = read.readable().await?;
 
@@ -101,7 +97,7 @@ impl AsyncAcquireClient {
             },
             Wait::Thread(waiters) => waiters.acquire().await?,
         };
-        #[cfg(not(any(unix, windows)))]
+        #[cfg(not(unix))]
         let data = client.acquire_async().await?;
 
         Ok(Acquired::new(&self.client, data))

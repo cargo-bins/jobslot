@@ -146,7 +146,7 @@ cfg_select! {
 mod async_client;
 #[cfg(any(feature = "tokio", not(unix)))]
 pub use async_client::AsyncAcquireClient;
-#[cfg(any(all(unix, feature = "tokio"), windows))]
+#[cfg(all(unix, feature = "tokio"))]
 mod waiters;
 
 /// Command that can be accepted by this crate.
