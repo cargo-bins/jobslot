@@ -16,27 +16,24 @@
 //! Starting from GNU `make` version 4.4, named pipe becomes the default way
 //! in communication on Unix, which is supported by this crate.
 //!
-//! However, [`Client::new`] still creates an anonymous pipe passed by fds to
-//! keep backwards compatibility with existing programs, e.g. make < 4.4.
-//!
-//! To create a new fifo on unix, use [`Client::new_with_fifo`].
-//! [`Client::configure`] passes a fifo by its path, unless
-//! [`JobserverConfig::fifo_as_fds`] is set.
+//! [`Client::new`] creates one, in [`env::temp_dir`]. However,
+//! [`Client::configure`] passes it by fds to keep backwards compatibility with
+//! existing programs, e.g. make < 4.4, unless you turn
+//! [`JobserverConfig::fifo_as_fds`] off.
 //!
 //! The jobserver protocol in `make` also dictates when tokens are acquired to
 //! run child work, and clients using this crate should take care to implement
 //! such details to ensure correct interoperation with `make` itself.
 //!
-//! ## Advantages over `jobserver`?
+//! ## Differences from `jobserver`
 //!
-//!  - `jobslot` contains bug fix for [Client::configure is unsafe]
-//!  - `jobslot` removed use of signal handling in the helper thread on unix
-//!  - `jobslot` uses `winapi` on windows instead of manually declaring bindings (some of the bindings seem to be wrong)
-//!  - `jobslot` uses `getrandom` on windows instead of making homebrew one using raw windows api
-//!  - `jobslot::Client::from_env` can be called any number of times on Windows and Unix.
-//!
-//! [Client::configure is unsafe]: https://github.com/alexcrichton/jobserver-rs/issues/25
-//!
+//!  - [`JobserverConfig`] says which environment variables to set and how to
+//!    pass the jobserver, as a named pipe or as fds
+//!  - Works with `tokio::process::Command` or any other type that implements
+//!    [`Command`]
+//!  - `AsyncAcquireClient` waits for a token without blocking the thread
+//!  - [`Client::try_acquire`] and `AsyncAcquireClient` replace the helper
+//!    thread, and never need a signal handler
 //!
 //! ## Examples
 //!
@@ -78,7 +75,8 @@
 //!
 //! ## Features
 //!
-//!  - tokio: This would enable support of `tokio::process::Command`.
+//!  - tokio: This would enable `AsyncAcquireClient` on unix (it isn't available
+//!    on Windows) and support of `tokio::process::Command`.
 //!    You would be able to write:
 //!
 //!    ```
@@ -124,28 +122,26 @@
 // the `docsrs` configuration attribute is defined
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(unix)]
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::{env, error::Error as StdError, ffi, fmt, io, ops, process, sync::Arc};
+use std::{env, ffi, io, process, sync::Arc};
 
-use cfg_if::cfg_if;
-
-cfg_if! {
-    if #[cfg(unix)] {
-        #[path = "unix.rs"]
-        mod imp;
-    } else if #[cfg(windows)] {
-        #[path = "windows.rs"]
-        mod imp;
-    } else if #[cfg(not(any(unix, windows)))] {
-        #[path = "wasm.rs"]
-        mod imp;
+cfg_select! {
+    unix => {
+        mod unix;
+        use unix as imp;
+    }
+    windows => {
+        mod windows;
+        use windows as imp;
+    }
+    _ => {
+        mod wasm;
+        use wasm as imp;
     }
 }
 
-#[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
 mod async_client;
-#[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+#[cfg(any(all(unix, feature = "tokio"), not(any(unix, windows))))]
 pub use async_client::AsyncAcquireClient;
 
 /// Command that can be accepted by this crate.
@@ -245,8 +241,9 @@ impl<T: Command> Command for &mut T {
 /// passes the jobserver.
 ///
 /// By default it sets only `CARGO_MAKEFLAGS`, which is what `cargo` reads,
-/// and passes a fifo by its path.
+/// and passes a fifo as fds.
 #[derive(Clone, Debug)]
+#[must_use = "it does nothing until it is passed to `Client::configure`"]
 pub struct JobserverConfig {
     cargo: bool,
     make: bool,
@@ -261,17 +258,21 @@ impl Default for JobserverConfig {
 }
 
 impl JobserverConfig {
-    /// Sets only `CARGO_MAKEFLAGS` and passes a fifo by its path.
+    /// Sets only `CARGO_MAKEFLAGS` and passes a fifo as fds.
     pub const fn new() -> Self {
         Self {
             cargo: true,
             make: false,
             envs: Vec::new(),
-            fifo_as_fds: false,
+            fifo_as_fds: true,
         }
     }
 
     /// Whether to set `CARGO_MAKEFLAGS`, which `cargo` reads. On by default.
+    ///
+    /// If this is off, `CARGO_MAKEFLAGS` is removed from the child's
+    /// environment: programs that use this crate or `jobserver` read it before
+    /// `MAKEFLAGS`, so they would use the jobserver it names instead.
     pub fn cargo(mut self, cargo: bool) -> Self {
         self.cargo = cargo;
         self
@@ -292,15 +293,11 @@ impl JobserverConfig {
 
     /// Whether to pass a fifo jobserver as the client's file descriptors
     /// instead of its path, for programs that don't understand
-    /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. Off by default.
+    /// `--jobserver-auth=fifo:PATH`, e.g. make < 4.4. On by default.
     ///
     /// Passing fds needs a `pre_exec` hook, so `Command` can't use
-    /// `posix_spawn`. It does nothing for a jobserver that isn't a fifo.
-    ///
-    /// The child then shares the open fifo with this process, including
-    /// `O_NONBLOCK`. [`Client::into_try_acquire_client`] doesn't refuse a
-    /// fifo client, so don't hold a [`TryAcquireClient`] while children that
-    /// may run make < 4.4 are running: it breaks if it gets nonblocking fds.
+    /// `posix_spawn`, and [`Client::try_acquire`] may be unsupported in the
+    /// child. This does nothing for a jobserver that isn't a fifo.
     pub fn fifo_as_fds(mut self, fifo_as_fds: bool) -> Self {
         self.fifo_as_fds = fifo_as_fds;
         self
@@ -340,27 +337,11 @@ pub trait CommandExt: Command + Sized {
 
 impl<T: Command> CommandExt for T {}
 
-#[derive(Debug)]
-struct ClientInner {
-    inner: imp::Client,
-    #[cfg(unix)]
-    acitve_try_acquire_client_count: Mutex<usize>,
-}
-
-impl ClientInner {
-    #[cfg(unix)]
-    fn acitve_try_acquire_client_count(&self) -> MutexGuard<'_, usize> {
-        self.acitve_try_acquire_client_count
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 /// A client of a jobserver
 ///
 /// This structure is the main type exposed by this library, and is where
 /// interaction to a jobserver is configured through. Clients are either created
-/// from scratch in which case the internal semphore is initialied on the spot,
+/// from scratch in which case the internal semaphore is initialized on the spot,
 /// or a client is created from the environment to connect to a jobserver
 /// already created.
 ///
@@ -370,7 +351,7 @@ impl ClientInner {
 /// Note that a `Client` implements the `Clone` trait, and all instances of a
 /// `Client` refer to the same jobserver instance.
 #[derive(Clone, Debug)]
-pub struct Client(Arc<ClientInner>);
+pub struct Client(Arc<imp::Client>);
 
 impl Client {
     /// Creates a new jobserver initialized with the given parallelism limit.
@@ -378,6 +359,12 @@ impl Client {
     /// A client to the jobserver created will be returned. This client will
     /// allow at most `limit` tokens to be acquired from it in parallel. More
     /// calls to `acquire` will cause the calling thread to block.
+    ///
+    /// In the jobserver protocol, every process has one token implicitly, which
+    /// it neither acquires nor releases. So a child process that is given a
+    /// jobserver with `limit` tokens runs up to `limit + 1` jobs. To run only
+    /// `limit` jobs in total, acquire a token for each child process and hold
+    /// it for as long as the child runs.
     ///
     /// Note that the created `Client` is not automatically inherited into
     /// spawned child processes from this program. Manual usage of the
@@ -395,36 +382,22 @@ impl Client {
     /// # Errors
     ///
     /// Returns an error if any I/O error happens when attempting to create the
-    /// jobserver client.
+    /// jobserver client. On unix it creates a fifo in [`env::temp_dir`], or in
+    /// `/tmp` if that path is relative or has characters that are special in
+    /// `MAKEFLAGS`. The last `Client` removes it when it is dropped, so it
+    /// stays there if the process exits before that.
     pub fn new(limit: usize) -> io::Result<Self> {
         imp::Client::new(limit).map(Self::new_inner)
     }
 
-    /// Same as [`Client::new`] except that it will create a named fifo on
-    /// unix, which [`Client::configure`] passes by its path instead of fds.
-    pub fn new_with_fifo(limit: usize) -> io::Result<Self> {
-        #[cfg(unix)]
-        {
-            imp::Client::new_fifo(limit).map(Self::new_inner)
-        }
-        #[cfg(not(unix))]
-        {
-            Self::new(limit)
-        }
-    }
-
     fn new_inner(inner: imp::Client) -> Self {
-        Self(Arc::new(ClientInner {
-            inner,
-            #[cfg(unix)]
-            acitve_try_acquire_client_count: Mutex::default(),
-        }))
+        Self(Arc::new(inner))
     }
 
     /// Attempts to connect to the jobserver specified in this process's
     /// environment.
     ///
-    /// When the a `make` executable calls a child process it will configure the
+    /// When a `make` executable calls a child process it will configure the
     /// environment of the child to ensure that it has handles to the jobserver
     /// it's passing down. This function will attempt to look for these details
     /// and connect to the jobserver.
@@ -440,12 +413,10 @@ impl Client {
     /// `Some` of the connected client will be returned. If no jobserver was
     /// found then `None` will be returned.
     ///
-    /// Note that on Unix  this function will configure the file descriptors
-    /// with `CLOEXEC` so they're not automatically inherited by spawned
-    /// children.
-    ///
-    /// Jobservers on Unix are implemented with `pipe` file descriptors,
-    /// and they're inherited from parent processes.
+    /// Note that on Unix, a jobserver can be passed as `pipe` file descriptors
+    /// that are inherited from the parent process. This function leaves them as
+    /// they are, so all children of this process inherit them, configured or
+    /// not.
     ///
     /// # Safety
     ///
@@ -465,14 +436,9 @@ impl Client {
             .or_else(|| env::var_os("MAKEFLAGS"))
             .or_else(|| env::var_os("MFLAGS"))?;
 
-        let var = {
-            cfg_if! {
-                if #[cfg(unix)] {
-                    std::os::unix::ffi::OsStrExt::as_bytes(var.as_os_str())
-                } else {
-                    var.to_str()?.as_bytes()
-                }
-            }
+        let var = cfg_select! {
+            unix => { std::os::unix::ffi::OsStrExt::as_bytes(var.as_os_str()) }
+            _ => { var.to_str()?.as_bytes() }
         };
         let makeflags = var.split(u8::is_ascii_whitespace);
 
@@ -514,9 +480,29 @@ impl Client {
     /// If an I/O error happens while acquiring a token then this function will
     /// return immediately with the error. If an error is returned then a token
     /// was not acquired.
+    ///
+    /// # Panics
+    ///
+    /// On platforms other than Unix and Windows, this panics if it has to wait
+    /// in a tokio runtime.
     pub fn acquire(&self) -> io::Result<Acquired> {
-        let data = self.0.inner.acquire()?;
+        let data = self.0.acquire()?;
         Ok(Acquired::new(self, data))
+    }
+
+    /// Similar to [`Client::acquire`], but returns `Ok(None)` instead of
+    /// blocking, if there is no token available.
+    ///
+    /// # Errors
+    ///
+    /// On unix, it returns [`io::ErrorKind::Unsupported`] for a pipe that
+    /// another process passed as file descriptors: it would need `O_NONBLOCK`
+    /// on them, but other processes share them, and this breaks make < 4.4. On
+    /// Linux, this only happens if `/dev/fd` can't be opened, and the kernel is
+    /// older than 6.4 or the pipe is a fifo, like the one of [`Client::new`].
+    pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
+        let data = self.0.try_acquire()?;
+        Ok(data.map(|data| Acquired::new(self, data)))
     }
 
     /// Returns amount of tokens in the read-side pipe.
@@ -529,7 +515,7 @@ impl Client {
     ///
     /// Underlying errors from the ioctl will be passed up.
     pub fn available(&self) -> io::Result<usize> {
-        self.0.inner.available()
+        self.0.available()
     }
 
     /// Configures `cmd` so that the processes it spawns have access to this
@@ -545,18 +531,18 @@ impl Client {
     ///
     /// ## Platform-specific behavior
     ///
-    /// On Unix, for a pipe this client created (with [`Client::new`], or a
-    /// fifo passed as fds), this also lets the two file descriptors be
-    /// inherited by the child, and `cmd` keeps them open for as long as it
-    /// lives, even after every `Client` is dropped. That needs a `pre_exec`
-    /// hook, so `Command` can't use `posix_spawn`.
+    /// On Unix, for a fifo passed as fds, this also lets the two file
+    /// descriptors be inherited by the child, and `cmd` keeps them open for as
+    /// long as it lives, even after every `Client` is dropped. That needs a
+    /// `pre_exec` hook, so `Command` can't use `posix_spawn`.
     ///
-    /// `cmd` does not keep a fifo passed by its path (the default for
-    /// [`Client::new_with_fifo`], whose fifo is removed when the last `Client`
-    /// is dropped) or a Windows semaphore alive: keep a `Client` until the
-    /// children no longer need the jobserver.
+    /// `cmd` does not keep a fifo passed by its path (which is removed when the
+    /// last `Client` is dropped) or a Windows semaphore alive: keep a `Client`
+    /// until the children no longer need the jobserver.
     ///
-    /// If `config` sets no environment variable, this does nothing.
+    /// If `config` sets no environment variable, this does nothing. Otherwise
+    /// it removes `CARGO_MAKEFLAGS` if `config` doesn't set it, see
+    /// [`JobserverConfig::cargo`].
     ///
     /// On platforms other than Unix and Windows this panics, unless `config`
     /// sets no environment variable.
@@ -564,7 +550,11 @@ impl Client {
         if config.envs().next().is_none() {
             return;
         }
-        let value = self.0.inner.configure(cmd, &self.0, config.fifo_as_fds);
+        let value = self.0.configure(cmd, config.fifo_as_fds);
+        // Children would inherit ours, and prefer it over `MAKEFLAGS`.
+        if !config.cargo {
+            cmd.env_remove("CARGO_MAKEFLAGS");
+        }
         for env in config.envs() {
             cmd.env(env, &value);
         }
@@ -576,8 +566,15 @@ impl Client {
     /// helper. If successful the process will need to guarantee that
     /// `release_raw` is called in the future.
     pub fn acquire_raw(&self) -> io::Result<()> {
-        self.0.inner.acquire()?;
+        self.0.acquire()?;
         Ok(())
+    }
+
+    /// Similar to [`Client::try_acquire`], but like [`Client::acquire_raw`] it
+    /// doesn't return an RAII helper. Returns whether it acquired a token.
+    pub fn try_acquire_raw(&self) -> io::Result<bool> {
+        let acquired = self.try_acquire()?;
+        Ok(acquired.map(Acquired::drop_without_releasing).is_some())
     }
 
     /// Releases a jobserver token back to the original jobserver.
@@ -586,47 +583,8 @@ impl Client {
     /// in some situations it could also be called to relinquish a process's
     /// implicit token temporarily which is then re-acquired later.
     pub fn release_raw(&self) -> io::Result<()> {
-        self.0.inner.release(None)?;
+        self.0.release(None)?;
         Ok(())
-    }
-
-    /// Get [`TryAcquireClient`], which supports non-blocking acquire.
-    ///
-    /// It would return `Err(IntoTryAcquireClientError::IncompatibleWithOlderMake)`
-    /// on unix if an annoymous pipe is used as jobserver.
-    ///
-    /// Once this function is called, on unix, `O_NONBLOCK` will bes et on jobserver
-    /// until the last instance of [`TryAcquireClient`] is dropped.
-    ///
-    /// A fifo client isn't refused, but a fifo passed to children as fds
-    /// ([`JobserverConfig::fifo_as_fds`]) shares `O_NONBLOCK` with them just
-    /// like an anonymous pipe, which breaks make < 4.4.
-    pub fn into_try_acquire_client(self) -> Result<TryAcquireClient, IntoTryAcquireClientError> {
-        #[cfg(unix)]
-        return {
-            // Construct `TryAcquireClient` here, in case `set_nonblocking`
-            // failed, its dtor would set it back to blocking.
-            let client = TryAcquireClient(self);
-
-            {
-                let mut active_try_acquire_client_count =
-                    client.0 .0.acitve_try_acquire_client_count();
-                *active_try_acquire_client_count += 1;
-
-                if *active_try_acquire_client_count == 1 {
-                    client.0 .0.inner.set_nonblocking()?;
-                }
-            }
-
-            if client.0 .0.inner.is_try_acquire_safe() {
-                Ok(client)
-            } else {
-                Err(IntoTryAcquireClientError::IncompatibleWithOlderMake(client))
-            }
-        };
-
-        #[cfg(not(unix))]
-        return Ok(TryAcquireClient(self));
     }
 }
 
@@ -635,15 +593,16 @@ impl Client {
 /// This token will be released back to the jobserver when it is dropped and
 /// otherwise represents the ability to spawn off another thread of work.
 #[derive(Debug)]
+#[must_use = "the token is released as soon as this is dropped"]
 pub struct Acquired {
-    client: Option<Arc<ClientInner>>,
+    client: Option<Client>,
     data: imp::Acquired,
 }
 
 impl Acquired {
     fn new(client: &Client, data: imp::Acquired) -> Self {
         Self {
-            client: Some(client.0.clone()),
+            client: Some(client.clone()),
             data,
         }
     }
@@ -663,153 +622,66 @@ impl Acquired {
 impl Drop for Acquired {
     fn drop(&mut self) {
         if let Some(client) = self.client.take() {
-            drop(client.inner.release(Some(&self.data)));
+            drop(client.0.release(Some(&self.data)));
         }
     }
 }
 
-/// Possible errors for [`Client::into_try_acquire_client`]
-#[derive(Debug)]
-pub enum IntoTryAcquireClientError {
-    /// The jobserver uses annoymous pipe, [`TryAcquireClient::try_acquire`]
-    /// requires setting `O_NONBLOCK`, since annoymous pipe is passed by fd,
-    /// it will affect all processes using the annoymous pipe,
-    /// which will break make < `4.4`.
-    ///
-    /// If you know that no make < `4.4` is spawned when [`TryAcquireClient`],
-    /// then you can simply unwrap this error and continue.
-    #[cfg(unix)]
-    IncompatibleWithOlderMake(TryAcquireClient),
-
-    /// Setting `O_NONBLOCK` failed.
-    #[cfg(unix)]
-    IoError(io::Error),
-}
-
-impl fmt::Display for IntoTryAcquireClientError {
-    #[cfg_attr(not(unix), allow(unused_variables))]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            #[cfg(unix)]
-            Self::IncompatibleWithOlderMake(_) => f.write_str(
-                r#"The jobserver uses annoymous pipe, `TryAcquireClient` will set `O_NONBLOCK`,
-since annoymous pipe is passed by fd, it will affect all processes using the annoymous pipe,
-which will break make < `4.4`."#,
-            ),
-
-            #[cfg(unix)]
-            Self::IoError(io_error) => write!(f, "io error: {}", io_error),
-
-            #[cfg(not(unix))]
-            _ => unreachable!(),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl From<io::Error> for IntoTryAcquireClientError {
-    fn from(io_error: io::Error) -> Self {
-        Self::IoError(io_error)
-    }
-}
-
-impl StdError for IntoTryAcquireClientError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        match self {
-            #[cfg(unix)]
-            Self::IoError(io_error) => Some(io_error),
-            _ => None,
-        }
-    }
-}
-
-/// Extension of [`Client`] that supports non-blocking acquire.
-#[derive(Debug, derive_destructure2::destructure)]
-pub struct TryAcquireClient(Client);
-
-impl ops::Deref for TryAcquireClient {
-    type Target = Client;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl TryAcquireClient {
-    /// Similar to [`Client::acquire`], but returns `Ok(None)`
-    /// instead of bocking, if there is no token available.
-    pub fn try_acquire(&self) -> io::Result<Option<Acquired>> {
-        match self.0 .0.inner.try_acquire() {
-            Ok(Some(data)) => Ok(Some(Acquired::new(&self.0, data))),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// Similar to [`Client::acquire_raw`], but returns `Ok(None)`
-    /// instead of blocking, if there is no token available.
-    pub fn try_acquire_raw(&self) -> io::Result<Option<()>> {
-        match self.0 .0.inner.try_acquire() {
-            Ok(Some(_)) => Ok(Some(())),
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    #[cfg(unix)]
-    fn cleanup(&self) -> io::Result<()> {
-        let mut active_try_acquire_client_count = self.0 .0.acitve_try_acquire_client_count();
-        *active_try_acquire_client_count -= 1;
-
-        if *active_try_acquire_client_count == 0 {
-            self.0 .0.inner.set_blocking()?;
-        }
-
-        Ok(())
-    }
-
-    /// Get back to [`Client`], return `Err` if clearing `O_NONBLOCK` fails.
-    pub fn into_inner(self) -> io::Result<Client> {
-        #[cfg(unix)]
-        self.cleanup()?;
-
-        Ok(self.destructure().0)
-    }
-}
-
-impl Drop for TryAcquireClient {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        let _ = self.cleanup();
-    }
-}
-
-#[cfg(unix)]
-impl std::os::unix::prelude::AsRawFd for TryAcquireClient {
-    fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
-        self.0 .0.inner.get_read_fd()
-    }
-}
-
+/// Calls `create` with random names until it gets one that isn't taken, but
+/// doesn't try for too long.
 #[cfg(any(unix, windows))]
-trait GenRandom {
-    fn new_random() -> io::Result<Self>
-    where
-        Self: Sized;
+fn create_with_random_name<T>(
+    prefix: &str,
+    mut create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::fmt::Write;
+
+    // 32B for the max size of u128
+    let mut name = String::with_capacity(prefix.len() + 32);
+
+    for _ in 0..100 {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes)?;
+
+        name.clear();
+        write!(name, "{prefix}{:x}", u128::from_ne_bytes(bytes)).unwrap();
+
+        match create(&name) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            res => return res,
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to find a unique name for the jobserver",
+    ))
 }
 
-#[cfg(any(unix, windows))]
-impl GenRandom for u128 {
-    fn new_random() -> io::Result<Self> {
-        use std::mem::{transmute_copy, MaybeUninit};
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
 
-        const UNINIT_BYTE: MaybeUninit<u8> = MaybeUninit::<u8>::uninit();
-        let mut uninit_bytes = [UNINIT_BYTE; 16];
+    #[test]
+    fn retry_if_the_name_is_taken() {
+        let mut names = Vec::new();
+        let taken = || io::Error::from(io::ErrorKind::AlreadyExists);
 
-        getrandom::fill_uninit(&mut uninit_bytes)?;
+        create_with_random_name("prefix_", |name| {
+            names.push(name.to_owned());
+            if names.len() < 3 {
+                Err(taken())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
 
-        Ok(u128::from_ne_bytes(unsafe {
-            transmute_copy(&uninit_bytes)
-        }))
+        assert!(names.iter().all(|name| name.starts_with("prefix_")));
+        names.dedup();
+        assert_eq!(names.len(), 3);
+
+        let err = create_with_random_name("", |_| Err::<(), _>(taken())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 }

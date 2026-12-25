@@ -7,29 +7,17 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 
-#[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+#[cfg(all(unix, feature = "tokio"))]
 use jobslot::AsyncAcquireClient;
-use jobslot::{Client, JobserverConfig, TryAcquireClient};
-
-fn get_try_acquire_client(client: Client) -> TryAcquireClient {
-    match client.into_try_acquire_client() {
-        Ok(client) => client,
-        #[cfg(unix)]
-        Err(jobslot::IntoTryAcquireClientError::IncompatibleWithOlderMake(client)) => client,
-        res => res.unwrap(),
-    }
-}
+use jobslot::{Client, JobserverConfig};
 
 #[cfg(unix)]
 #[test]
 fn limit_beyond_pipe_capacity() {
     // More tokens than the pipe holds: an error, not a hang.
-    let limit = 1 << 20;
-    for client in [Client::new(limit), Client::new_with_fifo(limit)] {
-        let err = client.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
-        assert!(err.to_string().contains("capacity"), "{}", err);
-    }
+    let err = Client::new(1 << 20).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(err.to_string().contains("capacity"), "{}", err);
 }
 
 fn env_of<'a>(cmd: &'a Command, name: &str) -> Option<&'a std::ffi::OsStr> {
@@ -57,7 +45,10 @@ fn config_picks_the_env_vars() {
         .extra_env("MY_FLAGS");
     c.configure(&mut cmd, &config);
 
-    assert!(env_of(&cmd, "CARGO_MAKEFLAGS").is_none());
+    // An inherited one would name another jobserver
+    assert!(cmd
+        .get_envs()
+        .any(|(key, val)| key == "CARGO_MAKEFLAGS" && val.is_none()));
     let value = env_of(&cmd, "MAKEFLAGS").unwrap();
     assert_eq!(env_of(&cmd, "MFLAGS"), Some(value));
     assert_eq!(env_of(&cmd, "MY_FLAGS"), Some(value));
@@ -65,17 +56,17 @@ fn config_picks_the_env_vars() {
 
 #[cfg(unix)]
 #[test]
-fn config_passes_fifo_by_path_unless_asked() {
-    let c = Client::new_with_fifo(1).unwrap();
+fn config_passes_fifo_as_fds_unless_asked() {
+    let c = Client::new(1).unwrap();
 
     let mut cmd = Command::new("true");
-    c.configure(&mut cmd, &JobserverConfig::new());
+    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(false));
     let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
     assert!(value.starts_with("-j --jobserver-auth=fifo:/"), "{}", value);
     assert!(!value.contains("--jobserver-fds"), "{}", value);
 
     let mut cmd = Command::new("true");
-    c.configure(&mut cmd, &JobserverConfig::new().fifo_as_fds(true));
+    c.configure(&mut cmd, &JobserverConfig::new());
     let value = env_of(&cmd, "CARGO_MAKEFLAGS").unwrap().to_str().unwrap();
     assert!(!value.contains("fifo:"), "{}", value);
     assert!(value.contains("--jobserver-auth="), "{}", value);
@@ -87,15 +78,18 @@ async fn server_smoke() {
     drop(c.acquire().unwrap());
     drop(c.acquire().unwrap());
 
-    let client = get_try_acquire_client(c);
-    client.try_acquire().unwrap().unwrap();
-    client.try_acquire().unwrap().unwrap();
+    drop(c.try_acquire().unwrap().unwrap());
+    drop(c.try_acquire().unwrap().unwrap());
 
-    #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+    assert!(c.try_acquire_raw().unwrap());
+    assert!(!c.try_acquire_raw().unwrap());
+    c.release_raw().unwrap();
+
+    #[cfg(all(unix, feature = "tokio"))]
     {
-        let client = AsyncAcquireClient::new(client).unwrap();
-        client.acquire().await.unwrap();
-        client.acquire_owned().await.unwrap();
+        let client = AsyncAcquireClient::new(c).unwrap();
+        drop(client.acquire().await.unwrap());
+        drop(client.acquire_owned().await.unwrap());
     }
 }
 
@@ -106,14 +100,13 @@ async fn server_multiple() {
     let b = c.acquire().unwrap();
     drop((a, b));
 
-    let client = get_try_acquire_client(c);
-    let a = client.try_acquire().unwrap().unwrap();
-    let b = client.try_acquire().unwrap().unwrap();
+    let a = c.try_acquire().unwrap().unwrap();
+    let b = c.try_acquire().unwrap().unwrap();
     drop((a, b));
 
-    #[cfg(any(all(feature = "tokio", unix), not(any(unix, windows))))]
+    #[cfg(all(unix, feature = "tokio"))]
     {
-        let client = AsyncAcquireClient::new(client).unwrap();
+        let client = AsyncAcquireClient::new(c).unwrap();
         let a = client.acquire().await.unwrap();
         let b = client.acquire().await.unwrap();
         drop((a, b))
@@ -271,8 +264,6 @@ fn zero_client() {
             }
         }
     });
-
-    let client = get_try_acquire_client(client);
 
     for _ in 0..1000 {
         assert!(client.try_acquire().unwrap().is_none());

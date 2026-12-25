@@ -1,12 +1,9 @@
 use std::{
-    convert::TryInto,
-    ffi::{CString, OsString},
-    fmt::Write,
+    ffi::{CStr, CString, OsString},
     io,
     mem::MaybeUninit,
     os::windows::io::{AsRawHandle, HandleOrNull, OwnedHandle},
     ptr,
-    sync::Arc,
 };
 
 use windows_sys::Win32::{
@@ -22,7 +19,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::GenRandom;
+use crate::{create_with_random_name, Command};
 
 #[derive(Debug)]
 pub struct Client {
@@ -40,70 +37,29 @@ impl Client {
         // Note that `limit == 0` is a valid argument above but Windows
         // won't let us create a semaphore with 0 slots available to it. Get
         // `limit == 0` working by creating a semaphore instead with one
-        // slot and then immediately acquire it (without ever releaseing it
+        // slot and then immediately acquire it (without ever releasing it
         // back).
         let create_limit: i32 = if limit == 0 { 1 } else { limit };
 
-        // Try a bunch of random semaphore names until we get a unique one,
-        // but don't try for too long.
-        let prefix = "__rust_jobslot_semaphore_";
-
-        let mut name = String::with_capacity(
-            prefix.len() +
-            // 32B for the max size of u128
-            32 +
-            // 1B for the null byte
-            1,
-        );
-        name.push_str(prefix);
-
-        for _ in 0..100 {
-            write!(&mut name, "{}\0", u128::new_random()?).unwrap();
-
-            let res: io::Result<OwnedHandle> = unsafe {
-                HandleOrNull::from_raw_handle(CreateSemaphoreA(
-                    ptr::null_mut(),
-                    create_limit,
-                    create_limit,
-                    name.as_ptr(),
-                ))
-            }
-            .try_into()
-            .map_err(|_| io::Error::last_os_error());
-
-            match res {
-                Ok(sem) => {
-                    name.pop(); // chop off the trailing nul
-                    let client = Client {
-                        sem,
-                        name: name.into_boxed_str(),
-                    };
-                    if create_limit != limit {
-                        client.acquire()?;
-                    }
-                    return Ok(client);
-                }
-                Err(err) => {
-                    if err.raw_os_error() == Some(ERROR_ALREADY_EXISTS.try_into().unwrap()) {
-                        name.truncate(prefix.len());
-                        continue;
-                    } else {
-                        return Err(err);
-                    }
-                }
-            }
+        let client = create_with_random_name("__rust_jobslot_semaphore_", |name| {
+            Ok(Client {
+                sem: create_semaphore(create_limit, &CString::new(name)?)?,
+                name: name.into(),
+            })
+        })?;
+        if create_limit != limit {
+            client.acquire()?;
         }
-
-        Err(io::Error::other(
-            "failed to find a unique name for a semaphore",
-        ))
+        Ok(client)
     }
 
     pub unsafe fn open(var: &[u8]) -> Option<Client> {
+        let c_name = CString::new(var).ok()?;
+
         HandleOrNull::from_raw_handle(OpenSemaphoreA(
             SYNCHRONIZE | SEMAPHORE_MODIFY_STATE,
             FALSE,
-            CString::new(var).ok()?.as_bytes().as_ptr(),
+            c_name.as_ptr().cast(),
         ))
         .try_into()
         .ok()
@@ -168,12 +124,7 @@ impl Client {
 
     /// Returns the `MAKEFLAGS` value that tells children how to reach this
     /// jobserver: they open the semaphore by its name.
-    pub fn configure<Cmd, T>(
-        &self,
-        _cmd: &mut Cmd,
-        _owner: &Arc<T>,
-        _fifo_as_fds: bool,
-    ) -> OsString {
+    pub fn configure<Cmd: Command>(&self, _cmd: &mut Cmd, _fifo_as_fds: bool) -> OsString {
         format!("-j --jobserver-fds={0} --jobserver-auth={0}", self.name).into()
     }
 
@@ -190,5 +141,37 @@ impl Client {
         } else {
             Ok(0)
         }
+    }
+}
+
+fn create_semaphore(limit: i32, name: &CStr) -> io::Result<OwnedHandle> {
+    let handle = unsafe {
+        HandleOrNull::from_raw_handle(CreateSemaphoreA(
+            ptr::null(),
+            limit,
+            limit,
+            name.as_ptr().cast(),
+        ))
+    };
+    let err = io::Error::last_os_error();
+
+    match OwnedHandle::try_from(handle) {
+        // If the name is taken, it returns a handle to the existing object.
+        Ok(sem) if err.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) => Ok(sem),
+        _ => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taken_name() {
+        let client = Client::new(1).unwrap();
+        let name = CString::new(&*client.name).unwrap();
+
+        let err = create_semaphore(1, &name).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 }
