@@ -1,11 +1,16 @@
-use std::{fs::File, io, sync::Arc, thread};
+use std::{
+    fs::File,
+    io::{self, Read},
+    sync::Arc,
+    thread,
+};
 
 use tokio::{
     io::{unix::AsyncFd, Interest},
     sync::{oneshot, Mutex, OwnedMutexGuard},
 };
 
-use super::poll_readable;
+use super::{poll_readable, read_token};
 use crate::{Acquired, Client};
 
 #[derive(Debug)]
@@ -61,7 +66,7 @@ impl AsyncClient {
     /// If another process takes the token first, reading blocks until there is
     /// another one, so a thread has to do it.
     ///
-    /// Returns `None` if the read ends without a token.
+    /// Returns `None` if somebody else set `O_NONBLOCK` and the token is gone.
     async fn read_in_thread(&self, turn: OwnedMutexGuard<()>) -> io::Result<Option<Acquired>> {
         let client = self.client.clone();
         let (tx, rx) = oneshot::channel();
@@ -69,16 +74,19 @@ impl AsyncClient {
             .name("jobslot-acquire".into())
             .spawn(move || {
                 let _turn = turn;
-                if tx.is_closed() {
-                    return;
-                }
+                while !tx.is_closed() {
+                    // From here on, dropping the token releases it.
+                    let result = read_token(|buf| (&client.0.read).read(buf))
+                        .map(|data| Some(Acquired::new(&client, data?)));
 
-                let result = match client.0.acquire_allow_interrupts() {
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(None),
-                    result => result,
-                };
-                // If the future is gone, this drops the token, so releases it.
-                let _ = tx.send(result.map(|data| Some(Acquired::new(&client, data?))));
+                    match result {
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                        result => {
+                            let _ = tx.send(result);
+                            return;
+                        }
+                    }
+                }
             })?;
 
         rx.await

@@ -627,14 +627,6 @@ impl Drop for Acquired {
     }
 }
 
-/// The fd to wait for until [`Client::try_acquire`] may get a token.
-#[cfg(unix)]
-impl std::os::unix::prelude::AsRawFd for Client {
-    fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
-        self.0.read_file().as_raw_fd()
-    }
-}
-
 /// Calls `create` with random names until it gets one that isn't taken, but
 /// doesn't try for too long.
 #[cfg(any(unix, windows))]
